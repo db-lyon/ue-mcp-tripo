@@ -1,14 +1,32 @@
 actionPrefix: tripo
-# asset(import_model), which generate imports through, ships in 1.4.16-beta.10.
-minServerVersion: 1.4.16-beta.10
+displayName: Tripo Connector
+# Plugin views, row buttons, app-only actions and the secret store ship in
+# 1.4.16-beta.11 (asset(import_model), which generate imports through, in beta.10).
+minServerVersion: 1.4.16-beta.11
 
 # Tripo owns a domain (AI 3D generation, rigging and animation) that fits no
 # built-in category, so the plugin provides its own `tripo` tool. Every Tripo
 # call goes through the tripo-cli version pinned in package.json; import into
 # Unreal is core's job, asset(action="import_model").
 #
-# Auth: `tripo login` (stored in ~/.tripo) or TRIPO_API_KEY in the server
-# environment.
+# Auth: TRIPO_API_KEY, saved through the settings view into ue-mcp's per-user
+# secret store (which puts it in the server environment for the CLI) or set
+# in the environment by the user, which wins; or a `tripo login` sign-in
+# stored in ~/.tripo, which the settings view runs through the CLI's device
+# flow.
+
+secrets:
+  - name: TRIPO_API_KEY
+    label: Tripo API key
+    url: https://developers.tripo3d.ai/en/keys
+
+ui:
+  views:
+    settings.html:
+      entry: dist/ui/settings.html
+      title: Tripo
+  buttons:
+    - { id: settings, label: Settings, view: "ui://tripo/settings.html" }
 
 registry:
   tagline: Prompt or image to a rigged, textured Unreal character with Tripo
@@ -26,12 +44,14 @@ provides:
       Tripo AI 3D generation into Unreal, through the pinned tripo-cli.
       generate turns a prompt, image or task into an imported asset; cli runs
       any tripo command (doctor, balance, task, anim, mesh, model, ...) and
-      returns its JSON. Sign in with tripo(action="cli", args=["login","--region","ov","--no-wait"])
-      or set TRIPO_API_KEY.
+      returns its JSON. Not signed in: ask the user to open the plugin's
+      Settings in Studio, or sign in with
+      tripo(action="cli", args=["login","--region","ov","--no-wait"]).
     actions:
       generate:
         task: tripo.generate
         effect: mutate
+        visibility: [model]   # the agent's; the settings view never spends credits
         description: >-
           Prompt, image(s) or task ref to an imported Unreal asset. Runs one
           `tripo make` with --for anim (rig=true, default) or --for game-pc,
@@ -78,6 +98,7 @@ provides:
       cli:
         task: tripo.cli
         effect: mutate
+        visibility: [model]
         description: >-
           Run the pinned tripo-cli with args (the command line as an array,
           e.g. ["doctor"], ["balance"], ["task","get","<id>"]). Adds --json
@@ -89,7 +110,54 @@ provides:
           args:       { type: array, required: true, description: "tripo arguments, without the binary name" }
           timeoutSec: { type: number, description: "Stop the CLI after this many seconds (default 300)" }
 
+      # The settings view's actions. visibility [app]: on no tool the agent
+      # sees, and callable only from this plugin's own view.
+      auth_status:
+        task: tripo.auth_status
+        effect: read
+        visibility: [app]
+        description: Whether an API key is set and from where, and the account `tripo whoami` reports
+      set_key:
+        task: tripo.set_key
+        effect: read
+        visibility: [app]
+        description: Save a Tripo API key in ue-mcp's per-user secret store
+        schema:
+          apiKey: { type: string, required: true }
+      clear_key:
+        task: tripo.clear_key
+        effect: read
+        visibility: [app]
+        description: Remove the saved API key
+      login_start:
+        task: tripo.login_start
+        effect: read
+        visibility: [app]
+        description: Start Tripo's browser device sign-in; returns the url, one-time code and expiry
+        schema:
+          region: { type: string, description: "ov (international, default) | cn (China mainland)" }
+      login_poll:
+        task: tripo.login_poll
+        effect: read
+        visibility: [app]
+        description: Check or finish the sign-in login_start began; state pending | done | expired | error
+
 tasks:
+  tripo.auth_status:
+    class_path: tasks/AuthStatus
+    description: "API key and sign-in status"
+  tripo.set_key:
+    class_path: tasks/SetKey
+    description: "Save the Tripo API key"
+  tripo.clear_key:
+    class_path: tasks/ClearKey
+    description: "Remove the saved Tripo API key"
+  tripo.login_start:
+    class_path: tasks/LoginStart
+    description: "Start the Tripo browser sign-in"
+  tripo.login_poll:
+    class_path: tasks/LoginPoll
+    description: "Finish or check the Tripo sign-in"
   tripo.generate:
     class_path: tasks/Generate
     description: "Prompt, image or task to an asset imported through core"
