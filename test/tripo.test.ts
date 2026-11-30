@@ -9,6 +9,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Cli from "../src/tasks/Cli.js";
+import LoginStart from "../src/tasks/LoginStart.js";
+import LoginPoll from "../src/tasks/LoginPoll.js";
+import LoginStatus from "../src/tasks/LoginStatus.js";
 import Generate, { chainFor, makeArgs } from "../src/tasks/Generate.js";
 
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-tripo.mjs");
@@ -51,7 +54,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const k of ["UE_MCP_TRIPO_CLI", "FAKE_TRIPO_RECORD", "FAKE_TRIPO_MODE", "FAKE_TRIPO_DELAY_MS", "TRIPO_API_KEY"]) {
+  for (const k of [
+    "UE_MCP_TRIPO_CLI", "FAKE_TRIPO_RECORD", "FAKE_TRIPO_MODE", "FAKE_TRIPO_DELAY_MS", "TRIPO_API_KEY",
+    "FAKE_TRIPO_LOGIN_STATE", "FAKE_TRIPO_LOGIN", "FAKE_TRIPO_LOGIN_EXPIRES", "FAKE_TRIPO_WHOAMI",
+  ]) {
     delete process.env[k];
   }
 });
@@ -333,5 +339,109 @@ describe("generate", () => {
   it("requires exactly one of prompt, images or task", async () => {
     const res = await make(Generate, { prompt: "a", task: "b" }).task.run();
     expect(res.error!.message).toContain("exactly one of prompt, images or task");
+  });
+});
+
+describe("login", () => {
+  beforeEach(() => {
+    process.env.FAKE_TRIPO_LOGIN_STATE = join(projectDir, "parked-grant.json");
+  });
+
+  it("login_start runs a non-blocking device login and returns the url, code and expiry", async () => {
+    const res = await make(LoginStart, {}).task.run();
+    expect(res.error?.message).toBeUndefined();
+    const data = res.data as { url: string; code: string; expiresAt: string; pollAfterMs: number };
+    expect(data.url).toBe("https://developers.tripo3d.ai/en/cli/authorize?user_code=ABCD-1234");
+    expect(data.code).toBe("ABCD-1234");
+    expect(Date.parse(data.expiresAt)).toBeGreaterThan(Date.now() + 800_000);
+    expect(data.pollAfterMs).toBeGreaterThan(0);
+    expect(recorded()[0].argv).toEqual(["login", "--region", "ov", "--no-wait", "--json", "--yes", "--no-open"]);
+    expect(recorded()[0].cwd).toBe(saved);
+  });
+
+  it("login_start passes region and rejects an unknown one", async () => {
+    await make(LoginStart, { region: "cn" }).task.run();
+    expect(recorded()[0].argv.slice(0, 4)).toEqual(["login", "--region", "cn", "--no-wait"]);
+    const bad = await make(LoginStart, { region: "eu" }).task.run();
+    expect(bad.error!.message).toContain('region must be "ov"');
+  });
+
+  it("login_start returns the same code while a sign-in is pending", async () => {
+    const first = await make(LoginStart, {}).task.run();
+    const again = await make(LoginStart, {}).task.run();
+    expect(again.data?.code).toBe(first.data?.code);
+  });
+
+  it("login_poll is pending until approved, then done", async () => {
+    await make(LoginStart, {}).task.run();
+    const pending = await make(LoginPoll, {}).task.run();
+    expect(pending.data).toEqual({ state: "pending" });
+    process.env.FAKE_TRIPO_LOGIN = "approved";
+    const done = await make(LoginPoll, {}).task.run();
+    expect(done.data).toEqual({ state: "done" });
+    const after = await make(LoginPoll, {}).task.run();
+    expect(after.data?.state).toBe("error");
+  });
+
+  it("login_poll reports expired when the CLI says the grant expired", async () => {
+    await make(LoginStart, {}).task.run();
+    process.env.FAKE_TRIPO_LOGIN = "expired";
+    const res = await make(LoginPoll, {}).task.run();
+    expect(res.data?.state).toBe("expired");
+    expect(res.data?.message).toContain("login_start");
+  });
+
+  it("login_poll reports expired when the stored expiry has passed, without calling the CLI", async () => {
+    process.env.FAKE_TRIPO_LOGIN_EXPIRES = "1";
+    await make(LoginStart, {}).task.run();
+    await new Promise((r) => setTimeout(r, 1100));
+    const before = recorded().length;
+    const res = await make(LoginPoll, {}).task.run();
+    expect(res.data?.state).toBe("expired");
+    expect(recorded()).toHaveLength(before);
+  });
+
+  it("login_poll reports error for a denied grant, a service failure, and no sign-in in progress", async () => {
+    const none = await make(LoginPoll, {}).task.run();
+    expect(none.data).toEqual({ state: "error", message: expect.stringContaining("login_start") });
+
+    await make(LoginStart, {}).task.run();
+    process.env.FAKE_TRIPO_LOGIN = "net";
+    const net = await make(LoginPoll, {}).task.run();
+    expect(net.data?.state).toBe("error");
+    expect(net.data?.message).toContain("unavailable");
+
+    process.env.FAKE_TRIPO_LOGIN = "denied";
+    const denied = await make(LoginPoll, {}).task.run();
+    expect(denied.data?.state).toBe("error");
+    expect(denied.data?.message).toContain("denied");
+  });
+
+  it("login_status is signed in with a key in the environment, without returning the key", async () => {
+    const res = await make(LoginStatus, {}).task.run();
+    expect(res.data).toEqual({ signedIn: true, account: "TRIPO_API_KEY (ov)" });
+    expect(JSON.stringify(res.data)).not.toContain("tsk_");
+    expect(recorded()[0].argv).toEqual(["whoami", "--json", "--yes", "--no-open"]);
+  });
+
+  it("login_status names the profile for a stored sign-in", async () => {
+    delete process.env.TRIPO_API_KEY;
+    const res = await make(LoginStatus, {}).task.run();
+    expect(res.data).toEqual({ signedIn: true, account: "profile default (ov)" });
+  });
+
+  it("login_status answers signedIn false, not an error, when signed out", async () => {
+    delete process.env.TRIPO_API_KEY;
+    process.env.FAKE_TRIPO_WHOAMI = "out";
+    const res = await make(LoginStatus, {}).task.run();
+    expect(res.success).toBe(true);
+    expect(res.data).toEqual({ signedIn: false });
+  });
+
+  it("login_status still fails on a network error", async () => {
+    process.env.FAKE_TRIPO_WHOAMI = "net";
+    const res = await make(LoginStatus, {}).task.run();
+    expect(res.success).toBe(false);
+    expect(res.error!.message).toContain("network unreachable");
   });
 });

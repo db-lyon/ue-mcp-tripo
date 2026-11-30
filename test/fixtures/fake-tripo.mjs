@@ -8,7 +8,7 @@
  *   FAKE_TRIPO_MODE     ok (default) | fail | crash | stopped-early
  *   FAKE_TRIPO_DELAY_MS how long make takes
  */
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const argv = process.argv.slice(2);
@@ -30,6 +30,73 @@ const command = argv[0];
 
 if (command === "balance") {
   emit({ balance: 1200, frozen: 200 });
+  process.exit(0);
+}
+
+// whoami mirrors dist/commands/login.js: exit 3 with error JSON when no key is
+// configured, else the masked key, its source, profile and region.
+if (command === "whoami") {
+  if (process.env.FAKE_TRIPO_WHOAMI === "out") {
+    emit({ error: "no API key configured", exit_code: 3, suggestion: 'run "tripo login"' });
+    process.exit(3);
+  }
+  if (process.env.FAKE_TRIPO_WHOAMI === "net") {
+    emit({ error: "network unreachable", exit_code: 7 });
+    process.exit(7);
+  }
+  emit({
+    key: "tsk_****test",
+    source: process.env.TRIPO_API_KEY ? "env:TRIPO_API_KEY" : "profile:default",
+    profile: "default",
+    region: "ov",
+    api_base_url: "https://api.tripo3d.ai/v2/openapi",
+    balance: 1200,
+    frozen: 200,
+    profiles: [{ name: "default", region: "ov", active: true }],
+  });
+  process.exit(0);
+}
+
+// login --no-wait mirrors runHeadlessLogin. FAKE_TRIPO_LOGIN_STATE is the
+// parked grant (the CLI's pending-login.json); FAKE_TRIPO_LOGIN decides what a
+// check finds: pending (default) | approved | expired | denied | net.
+if (command === "login") {
+  const stateFile = process.env.FAKE_TRIPO_LOGIN_STATE;
+  const region = opt("--region");
+  if (!region) {
+    emit({ error: "non-interactive login needs --region", exit_code: 2 });
+    process.exit(2);
+  }
+  const parked = stateFile && existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : null;
+  const result = process.env.FAKE_TRIPO_LOGIN ?? "pending";
+  if (parked) {
+    if (result === "approved") {
+      unlinkSync(stateFile);
+      emit({ status: "logged_in", profile: "default", region, key: "tsk_****test", balance: 1200 });
+      process.exit(0);
+    }
+    if (result === "expired" || result === "denied") {
+      unlinkSync(stateFile);
+      const error = result === "expired" ? 'authorization expired - run "tripo login" again for a fresh code' : 'authorization denied - run "tripo login" again to retry';
+      emit({ error, exit_code: 3 });
+      process.exit(3);
+    }
+    if (result === "net") {
+      emit({ error: "authorization service unavailable (boom); the code is still valid", exit_code: 7 });
+      process.exit(7);
+    }
+  }
+  const grant = parked ?? { user_code: process.env.FAKE_TRIPO_LOGIN_CODE ?? "ABCD-1234", expires_in: Number(process.env.FAKE_TRIPO_LOGIN_EXPIRES ?? 900) };
+  if (!parked && stateFile) writeFileSync(stateFile, JSON.stringify(grant));
+  emit({
+    status: "pending",
+    profile: "default",
+    region,
+    user_code: grant.user_code,
+    verification_url: `https://developers.tripo3d.ai/en/cli/authorize?user_code=${grant.user_code}`,
+    expires_in: grant.expires_in,
+    next: `tripo login --region ${region} --no-wait`,
+  });
   process.exit(0);
 }
 
