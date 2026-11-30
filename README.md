@@ -1,11 +1,13 @@
 # ue-mcp-tripo
 
-A [ue-mcp](https://github.com/db-lyon/ue-mcp) plugin that turns a prompt or an image into a rigged, textured Unreal Engine skeletal mesh with [Tripo](https://www.tripo3d.ai). It generates the model, auto-rigs it with Unreal Mannequin bone names, optionally retargets a preset animation, converts it to FBX with embedded textures, and hands the file to ue-mcp's own `asset(action="import_model")`.
+A [ue-mcp](https://github.com/db-lyon/ue-mcp) plugin that brings [Tripo](https://www.tripo3d.ai) into Unreal Engine through Tripo's own command-line tool, [tripo-cli](https://www.npmjs.com/package/tripo-cli). One call turns a prompt or an image into a rigged, textured skeletal mesh with Unreal Mannequin bone names, and every other CLI command is available through a passthrough.
+
+The plugin pins an exact tripo-cli version as a dependency and runs it from its own `node_modules`, so there is nothing else to install.
 
 ## Requirements
 
 - ue-mcp 1.4.16-beta.10 or later
-- A Tripo API key with credits, from [platform.tripo3d.ai](https://platform.tripo3d.ai)
+- A Tripo account with credits
 
 ## Install
 
@@ -13,39 +15,71 @@ A [ue-mcp](https://github.com/db-lyon/ue-mcp) plugin that turns a prompt or an i
 ue-mcp plugin install tripo
 ```
 
-Set `TRIPO_API_KEY` in the environment of the ue-mcp server process, then restart the server. Check it with:
+Sign in through the CLI's device login, which works without a terminal. It prints a URL and a one-time code; authorize in the browser, then run the same call again to finish:
 
 ```
-tripo(action="setup")
+tripo(action="cli", args=["login", "--region", "ov", "--no-wait"])
 ```
 
-## Use
+Use `--region cn` for an account on the China site. Setting `TRIPO_API_KEY` in the ue-mcp server environment works too, and takes priority over a stored login. Confirm the key, network and balance with:
+
+```
+tripo(action="cli", args=["doctor"])
+```
+
+## Generate
 
 ```
 tripo(action="generate", prompt="a stylized knight in plate armor", animation="idle")
 ```
 
-That one call runs Tripo generation, rig-check, rig, the idle animation, FBX conversion and the download, then imports the result as a skeletal mesh under `/Game/Tripo`. Add `place=true` to put it in the open level.
+This runs a single `tripo make` with Unreal defaults, writes its output to `<project>/Saved/Tripo/<name>`, and imports the model with ue-mcp's `asset(action="import_model")`. For the call above, the command is:
 
-| Action | What it does |
+```
+tripo make "a stylized knight in plate armor" --for anim
+  --then "rig-check,rig:rig_type=biped,spec=unreal,retarget:animation=preset:idle,convert:fbx"
+  -p pbr=true -o <project>/Saved/Tripo/AStylizedKnightInPlateArmor --json --yes --no-open
+```
+
+The result carries the Tripo task ids, the credits spent, the import result and the import's warnings.
+
+| Option | Effect |
 |---|---|
-| `generate` | Prompt or image to an imported asset. `rig=false` gives a static mesh. `wait=false` returns the generation task id at once. |
-| `status` | Reads one Tripo task: status, progress, output URLs and Tripo's error text on failure. |
-| `import` | Continues the chain from any task id (generate, rig, retarget, convert), or imports a model file on disk. |
-| `setup` | Confirms the key and reads the credit balance. |
+| `prompt`, `images` or `task` | The input: text, one image or 2 to 4 views (absolute paths or URLs), or an existing task id to continue from. |
+| `rig=false` | Uses `--for game-pc` and imports a static mesh. |
+| `rigType` | `biped` (default, with `spec=unreal`), another body type, or `auto` to let rig-check decide. |
+| `animation` | One preset animation, such as `walk`. |
+| `format=glb` | Skips the FBX conversion. |
+| `params`, `model`, `then` | Extra `-p key=value` pairs, a generation model, or a replacement `--then` chain. |
+| `dryRun=true` | Returns the plan and the credit estimate without spending anything. |
+| `place`, `location`, `destination`, `name`, ... | Passed to `asset(import_model)`. |
 
-A full run takes a few minutes. Each call waits up to `waitSec` (default 300). If Tripo is still working when that runs out, the call returns `status=pending` with every task id so far and the `import` call that picks up where it stopped. The parameter reference and more recipes are in [knowledge/tripo.md](knowledge/tripo.md).
+A full run takes a few minutes. The call waits up to `waitSec` (default 300); `wait=false` returns at once. If `make` is still running, the result is `status=pending` with a `jobDir`, and `tripo(action="generate", resume="<jobDir>")` waits for it and imports the model. The CLI keeps running on its own in the meantime.
+
+A model file already on disk does not need Tripo at all: import it with `asset(action="import_model", filePath="...", kind="skeletal")`.
+
+## Any other CLI command
+
+`tripo(action="cli", args=[...])` runs the pinned CLI with the given arguments plus `--json --yes --no-open`, and returns the parsed JSON result. A failed command returns the CLI's error message and the end of its stderr.
+
+```
+tripo(action="cli", args=["balance"])
+tripo(action="cli", args=["task", "get", "<task id>"])
+tripo(action="cli", args=["anim", "retarget", "<task id>", "-p", "animation=preset:run"])
+```
+
+Commands stop after `timeoutSec` (default 300). For long jobs, pass `--no-wait` and follow up with `["task", "watch", "<id>", "--download"]`.
+
+Tripo's agent guide, generated from `tripo docs` of the pinned version, ships as the plugin's knowledge file and as a `tripo-cli` skill.
 
 ## Development
 
 ```bash
 npm install
-npm run build
-npm run check   # manifest validates against the ue-mcp loader; every task resolves
-npm test        # the whole chain against a mocked Tripo API and a mocked core import
+npm run build   # compiles, then generates knowledge/ and skills/ from `tripo docs`
+npm run check   # the manifest validates against the ue-mcp loader; every task resolves
+npm test        # both actions against a fake CLI, plus offline dry runs of the real one
 ```
-
-`TRIPO_BASE_URL` points the client at another Tripo host, such as `https://openapi.tripo3d.com` for the China region.
 
 ## License
 

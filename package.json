@@ -1,13 +1,14 @@
 {
   "name": "ue-mcp-tripo",
-  "version": "0.1.0",
-  "description": "Tripo plugin for ue-mcp. Prompt or image to a rigged, textured Unreal Engine 5 character: generate with Tripo, auto-rig, optionally animate, convert to FBX, and import through ue-mcp core.",
+  "version": "0.2.0",
+  "description": "Tripo plugin for ue-mcp. Runs Tripo's own CLI to turn a prompt or image into a rigged, textured Unreal Engine 5 character imported through ue-mcp core, and exposes every other CLI command through a passthrough.",
   "type": "module",
   "main": "dist/index.js",
   "files": [
     "dist",
     "ue-mcp.plugin.yml",
     "knowledge",
+    "skills",
     "README.md",
     "LICENSE"
   ],
@@ -38,13 +39,16 @@
   },
   "scripts": {
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
-    "build": "npm run clean && tsc",
+    "build": "npm run clean && tsc && node scripts/gen-docs.mjs",
     "check": "node scripts/check.mjs",
     "test": "vitest run",
     "prepare": "npm run build",
     "prepublishOnly": "npm run build && npm run check && npm test"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
+  },
+  "dependencies": {
+    "tripo-cli": "0.11.2"
   }
 }

@@ -1,350 +1,337 @@
 /**
- * The plugin against a mocked Tripo v3 API and a mocked core import. Nothing
- * here reaches the real Tripo service or an editor.
+ * The plugin against a fake tripo-cli (test/fixtures/fake-tripo.mjs) and a
+ * mocked core import. Nothing here reaches Tripo or an editor; the fake
+ * mimics the real CLI's output contract as documented by `tripo docs`.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import Generate from "../src/tasks/Generate.js";
-import ImportModel from "../src/tasks/ImportModel.js";
-import Status from "../src/tasks/Status.js";
-import Setup from "../src/tasks/Setup.js";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import Cli from "../src/tasks/Cli.js";
+import Generate, { chainFor, makeArgs } from "../src/tasks/Generate.js";
 
-const BASE = "https://tripo.test";
-const CDN = "https://cdn.tripo.test";
+const FAKE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-tripo.mjs");
 
-interface FakeTask {
-  task_id: string;
-  type: string;
-  body: Record<string, unknown>;
-  polls: number;
-  fail?: string;
-  output?: Record<string, unknown>;
-}
+type Result = { success: boolean; data?: Record<string, unknown>; error?: Error };
+type AnyTask = { run(): Promise<Result> };
 
-interface Request {
-  method: string;
-  path: string;
-  body?: Record<string, unknown>;
-  form?: boolean;
-  auth?: string | null;
-}
+let projectDir: string;
+let recordFile: string;
+let saved: string;
 
-const ROUTE_TYPES: Record<string, string> = {
-  "/v3/generation/text-to-model": "text_to_model",
-  "/v3/generation/image-to-model": "image_to_model",
-  "/v3/animations/rig-check": "animate_prerigcheck",
-  "/v3/animations/rig": "animate_rig",
-  "/v3/animations/retarget": "animate_retarget",
-  "/v3/models/convert": "convert_model",
-};
-
-/** A minimal stand-in for Tripo: tasks run for one poll, then succeed (or fail when told to). */
-class FakeTripo {
-  tasks = new Map<string, FakeTask>();
-  requests: Request[] = [];
-  next = 1;
-  /** Task type -> failure message for the next task of that type. */
-  failures: Record<string, string> = {};
-  /** Overrides for a type's success output. */
-  outputs: Record<string, Record<string, unknown>> = {};
-  /** Route -> error response for creation. */
-  createErrors: Record<string, { status: number; body: unknown }> = {};
-  /** Polls a task needs before it finishes. */
-  pollsToFinish = 1;
-
-  fetch = async (input: string | URL | globalThis.Request, init?: RequestInit): Promise<Response> => {
-    const url = new URL(String(input));
-    if (url.origin === CDN) return new Response(`model-bytes:${url.pathname}`, { status: 200 });
-    if (url.origin !== BASE) throw new Error(`unexpected host ${url.origin}`);
-
-    const method = init?.method ?? "GET";
-    const headers = new Headers(init?.headers);
-    const isForm = init?.body instanceof FormData;
-    const body = !isForm && typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
-    this.requests.push({ method, path: url.pathname, body, form: isForm, auth: headers.get("authorization") });
-
-    if (method === "POST" && url.pathname === "/v3/files") {
-      const file = (init!.body as FormData).get("file");
-      expect(file).toBeInstanceOf(Blob);
-      return json({ code: 0, data: { file_token: "file_abc123" } });
-    }
-    if (method === "GET" && url.pathname === "/v3/account/balance") {
-      return json({ code: 0, data: { balance: 1200, frozen: 200 } });
-    }
-    if (method === "POST" && ROUTE_TYPES[url.pathname]) {
-      const err = this.createErrors[url.pathname];
-      if (err) return json(err.body, err.status);
-      const type = ROUTE_TYPES[url.pathname];
-      const task_id = `${type}-${this.next++}`;
-      const fail = this.failures[type];
-      delete this.failures[type];
-      this.tasks.set(task_id, { task_id, type, body: body!, polls: 0, fail });
-      return json({ code: 0, data: { task_id } });
-    }
-    const m = /^\/v3\/tasks\/(.+)$/.exec(url.pathname);
-    if (method === "GET" && m) {
-      const t = this.tasks.get(decodeURIComponent(m[1]));
-      if (!t) return json({ code: 2001, message: "Task not found", suggestion: "Check the task id" }, 404);
-      t.polls++;
-      if (t.polls <= this.pollsToFinish) {
-        return json({ code: 0, data: { task_id: t.task_id, type: t.type, status: "running", progress: 50 } });
-      }
-      if (t.fail) {
-        return json({
-          code: 0,
-          data: { task_id: t.task_id, type: t.type, status: "failed", progress: 100, error_code: 3001, error_message: t.fail },
-        });
-      }
-      return json({
-        code: 0,
-        data: { task_id: t.task_id, type: t.type, status: "success", progress: 100, credits_consumed: 10, output: this.outputFor(t) },
-      });
-    }
-    return json({ code: 4001, message: `no route ${method} ${url.pathname}` }, 404);
-  };
-
-  outputFor(t: FakeTask): Record<string, unknown> {
-    if (this.outputs[t.type]) return this.outputs[t.type];
-    if (t.type === "animate_prerigcheck") return { riggable: true, rig_type: "biped" };
-    const ext = t.type === "convert_model" ? "fbx" : "glb";
-    return { model_url: `${CDN}/${t.task_id}/model.${ext}?sig=x`, rendered_image_url: `${CDN}/${t.task_id}/render.webp` };
-  }
-
-  created(): Array<{ path: string; body: Record<string, unknown> }> {
-    return this.requests
-      .filter((r) => r.method === "POST" && ROUTE_TYPES[r.path])
-      .map((r) => ({ path: r.path, body: r.body! }));
-  }
-}
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-}
-
-type AnyTask = { run(): Promise<{ success: boolean; data?: Record<string, unknown>; error?: Error }> };
-
-/** Build a task with core's asset(import_model) mocked. */
-function make<T>(Ctor: new (ctx: never, o: never) => T, options: Record<string, unknown>, importResult?: { success: boolean; data?: unknown; error?: Error }) {
-  const task = new Ctor({ executionPhase: "task" } as never, options as never);
+function make<T>(
+  Ctor: new (ctx: never, o: never) => T,
+  options: Record<string, unknown>,
+  importResult?: { success: boolean; data?: unknown; error?: Error },
+) {
+  const task = new Ctor({ executionPhase: "task", project: { projectDir } } as never, options as never);
   const call = vi.fn(async (_name: string, params: Record<string, unknown>) =>
-    importResult ?? { success: true, data: { kind: params.kind === "skeletal" ? "skeletal" : "static", mesh: `/Game/Tripo/${params.name}`, warnings: [] } },
+    importResult ?? {
+      success: true,
+      data: { kind: params.kind, mesh: `/Game/Tripo/${params.name}`, warnings: ["no materials found"] },
+    },
   );
   (task as unknown as { call: typeof call }).call = call;
   return { task: task as unknown as AnyTask, call };
 }
 
-let tripo: FakeTripo;
-let downloadDir: string;
+function recorded(): Array<{ argv: string[]; cwd: string; apiKey: string | null }> {
+  if (!existsSync(recordFile)) return [];
+  return readFileSync(recordFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+}
 
 beforeEach(() => {
-  tripo = new FakeTripo();
-  vi.stubGlobal("fetch", tripo.fetch);
+  projectDir = mkdtempSync(join(tmpdir(), "tripo-proj-"));
+  saved = join(projectDir, "Saved", "Tripo");
+  recordFile = join(projectDir, "record.jsonl");
+  process.env.UE_MCP_TRIPO_CLI = FAKE;
+  process.env.FAKE_TRIPO_RECORD = recordFile;
   process.env.TRIPO_API_KEY = "tsk_test";
-  process.env.TRIPO_BASE_URL = BASE;
-  process.env.TRIPO_POLL_INTERVAL_MS = "1";
-  downloadDir = mkdtempSync(join(tmpdir(), "tripo-test-"));
 });
 
 afterEach(() => {
-  vi.unstubAllGlobals();
-  delete process.env.TRIPO_API_KEY;
-  delete process.env.TRIPO_BASE_URL;
-  delete process.env.TRIPO_POLL_INTERVAL_MS;
+  for (const k of ["UE_MCP_TRIPO_CLI", "FAKE_TRIPO_RECORD", "FAKE_TRIPO_MODE", "FAKE_TRIPO_DELAY_MS", "TRIPO_API_KEY"]) {
+    delete process.env[k];
+  }
+});
+
+describe("cli passthrough", () => {
+  it("adds --json --yes --no-open, runs in Saved/Tripo with the server env, and returns the parsed JSON", async () => {
+    const { task } = make(Cli, { args: ["balance"] });
+    const res = await task.run();
+    expect(res.error?.message).toBeUndefined();
+    expect(res.data).toEqual({ args: ["balance", "--json", "--yes", "--no-open"], result: { balance: 1200, frozen: 200 } });
+    const [run] = recorded();
+    expect(run.argv).toEqual(["balance", "--json", "--yes", "--no-open"]);
+    expect(run.cwd).toBe(saved);
+    expect(run.apiKey).toBe("tsk_test");
+  });
+
+  it("does not repeat a flag the caller already passed", async () => {
+    const { task } = make(Cli, { args: ["task", "list", "--json", "--no-open"] });
+    await task.run();
+    expect(recorded()[0].argv).toEqual(["task", "list", "--json", "--no-open", "--yes"]);
+  });
+
+  it("returns the CLI's error, suggestion and a stderr tail without color codes on a non-zero exit", async () => {
+    process.env.FAKE_TRIPO_MODE = "fail";
+    const { task } = make(Cli, { args: ["task", "get", "nope"] });
+    const res = await task.run();
+    expect(res.success).toBe(false);
+    const msg = res.error!.message;
+    expect(msg).toContain("tripo task exited 8: task not found");
+    expect(msg).toContain("Suggestion: check the task id");
+    expect(msg).toContain("✗ task not found");
+    expect(msg).not.toContain("\x1b[");
+  });
+
+  it("stops the CLI at timeoutSec and says how to find the task", async () => {
+    process.env.FAKE_TRIPO_DELAY_MS = "10000";
+    const { task } = make(Cli, { args: ["make", "a tree"], timeoutSec: 0.5 });
+    const started = Date.now();
+    const res = await task.run();
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(res.success).toBe(false);
+    expect(res.error!.message).toContain("did not finish within");
+    expect(res.error!.message).toContain("--no-wait");
+  });
+
+  it("returns plain text for commands that print text", async () => {
+    const { task } = make(Cli, { args: ["docs"] });
+    const res = await task.run();
+    expect(res.data?.output).toContain("# Tripo CLI Skill");
+  });
+
+  it("refuses tripo mcp and tripo update with what to do instead", async () => {
+    const mcp = await make(Cli, { args: ["mcp"] }).task.run();
+    expect(mcp.error!.message).toContain("never exits");
+    const upd = await make(Cli, { args: ["update"] }).task.run();
+    expect(upd.error!.message).toContain("ue-mcp plugin update tripo");
+    expect(recorded()).toHaveLength(0);
+  });
+
+  it("requires args", async () => {
+    const res = await make(Cli, {}).task.run();
+    expect(res.error!.message).toContain('args=["doctor"]');
+  });
+});
+
+describe("generate args", () => {
+  it("defaults to a rigged Unreal biped with PBR and FBX", () => {
+    expect(makeArgs({ prompt: "a knight", animation: "walk" }, "/out")).toEqual([
+      "make", "a knight",
+      "--for", "anim",
+      "--then", "rig-check,rig:rig_type=biped,spec=unreal,retarget:animation=preset:walk,convert:fbx",
+      "-p", "pbr=true",
+      "-o", "/out",
+      "--json", "--yes", "--no-open",
+    ]);
+  });
+
+  it("uses game-pc and only convert:fbx for rig=false", () => {
+    expect(makeArgs({ prompt: "a crate", rig: false }, "/out").slice(0, 6)).toEqual(["make", "a crate", "--for", "game-pc", "--then", "convert:fbx"]);
+  });
+
+  it("drops --for and --then for rig=false format=glb", () => {
+    expect(makeArgs({ prompt: "a crate", rig: false, format: "glb" }, "/out")).toEqual([
+      "make", "a crate", "-p", "pbr=true", "-o", "/out", "--json", "--yes", "--no-open",
+    ]);
+  });
+
+  it("leaves rig type and spec to rig-check with rigType=auto, and skips spec for other body types", () => {
+    expect(chainFor({ rigType: "auto" })).toBe("rig-check,rig,convert:fbx");
+    expect(chainFor({ rigType: "quadruped", animation: "preset:quadruped:walk" })).toBe(
+      "rig-check,rig:rig_type=quadruped,retarget:animation=preset:quadruped:walk,convert:fbx",
+    );
+  });
+
+  it("continues a task ref without --for, with an optional PBR texture step, model and extra params", () => {
+    expect(makeArgs({ task: "abc", retexture: true, model: "H3.1", params: ["face_limit=20000"] }, "/out")).toEqual([
+      "make", "abc",
+      "--then", "texture:pbr=true,rig-check,rig:rig_type=biped,spec=unreal,convert:fbx",
+      "-p", "pbr=true",
+      "--model", "H3.1",
+      "-p", "face_limit=20000",
+      "-o", "/out",
+      "--json", "--yes", "--no-open",
+    ]);
+  });
+
+  it("passes 2 to 4 images as separate inputs", () => {
+    expect(makeArgs({ images: ["/a/front.png", "/a/back.png"] }, "/out").slice(0, 3)).toEqual(["make", "/a/front.png", "/a/back.png"]);
+  });
+});
+
+describe("the real pinned tripo-cli", () => {
+  // Offline: --dry-run makes no network calls and needs no key.
+  it.each([
+    { prompt: "a knight", animation: "walk" },
+    { prompt: "a crate", rig: false },
+    { prompt: "a fox", rigType: "quadruped" },
+    { task: "1ec04de3-5a0b-4e1c-9d1e-2f6a7b8c9d0e", retexture: true },
+  ])("validates generate's make args for %o", async (o) => {
+    delete process.env.UE_MCP_TRIPO_CLI;
+    delete process.env.TRIPO_API_KEY;
+    const res = await make(Generate, { ...o, dryRun: true }).task.run();
+    expect(res.error?.message).toBeUndefined();
+    const plan = res.data!.plan as { valid: boolean; steps: Array<{ name: string; payload: Record<string, unknown> }> };
+    expect(plan.valid).toBe(true);
+    const rig = plan.steps.find((s) => s.name === "rig");
+    if (o.rig !== false && !o.rigType) expect(rig?.payload).toMatchObject({ rig_type: "biped", spec: "unreal" });
+    if (o.prompt) expect(plan.steps[0].payload.pbr).toBe(true);
+  }, 30000);
 });
 
 describe("generate", () => {
-  it("runs generate, rig-check, rig, retarget and convert, downloads the FBX, and imports it through core as skeletal", async () => {
+  it("runs make into Saved/Tripo/<name> and imports the model through core as skeletal", async () => {
     const { task, call } = make(Generate, {
       prompt: "a cartoon knight",
       animation: "walk",
       place: true,
       location: { x: 0, y: 0, z: 100 },
-      downloadDir,
     });
     const res = await task.run();
     expect(res.error?.message).toBeUndefined();
-    expect(res.success).toBe(true);
 
-    const created = tripo.created();
-    expect(created.map((c) => c.path)).toEqual([
-      "/v3/generation/text-to-model",
-      "/v3/animations/rig-check",
-      "/v3/animations/rig",
-      "/v3/animations/retarget",
-      "/v3/models/convert",
+    const jobDir = join(saved, "ACartoonKnight");
+    const [run] = recorded();
+    expect(run.cwd).toBe(saved);
+    expect(run.argv).toEqual([
+      "make", "a cartoon knight",
+      "--for", "anim",
+      "--then", "rig-check,rig:rig_type=biped,spec=unreal,retarget:animation=preset:walk,convert:fbx",
+      "-p", "pbr=true",
+      "-o", jobDir,
+      "--json", "--yes", "--no-open",
     ]);
-    const [gen, check, rig, retarget, convert] = created;
-    expect(gen.body).toMatchObject({ prompt: "a cartoon knight", model: "v3.1-20260211", texture: true, pbr: true });
-    expect(check.body).toEqual({ input: "text_to_model-1" });
-    expect(rig.body).toMatchObject({ input: "text_to_model-1", model: "v3.0-20260909", rig_type: "biped", spec: "unreal", out_format: "glb" });
-    expect(retarget.body).toMatchObject({ input: "animate_rig-3", animation: "preset:walk", export_with_geometry: true });
-    expect(convert.body).toMatchObject({ input: "animate_retarget-4", format: "FBX", texture_packaging: "embedded", with_animation: true });
-    expect(tripo.requests.every((r) => r.auth === "Bearer tsk_test")).toBe(true);
 
-    const data = res.data!;
-    expect(data.status).toBe("imported");
-    expect(data.taskIds).toEqual({
-      generate: "text_to_model-1",
-      rigcheck: "animate_prerigcheck-2",
-      rig: "animate_rig-3",
-      retarget: "animate_retarget-4",
-      convert: "convert_model-5",
-    });
-    expect((data.stages as Array<{ status: string }>).every((s) => s.status === "success")).toBe(true);
-
-    const localPath = data.localModelPath as string;
-    expect(localPath).toBe(join(downloadDir, "ACartoonKnight.fbx"));
-    expect(readFileSync(localPath, "utf8")).toBe("model-bytes:/convert_model-5/model.fbx");
-
+    const modelFile = join(jobDir, "model.fbx");
     expect(call).toHaveBeenCalledTimes(1);
     expect(call).toHaveBeenCalledWith("asset.import_model", {
-      filePath: localPath,
+      filePath: modelFile,
       destination: "/Game/Tripo",
-      kind: "skeletal",
       name: "ACartoonKnight",
+      kind: "skeletal",
       place: true,
       location: { x: 0, y: 0, z: 100 },
     });
-    expect(data.import).toMatchObject({ kind: "skeletal", mesh: "/Game/Tripo/ACartoonKnight" });
+    expect(res.data).toMatchObject({
+      status: "imported",
+      name: "ACartoonKnight",
+      jobDir,
+      modelFile,
+      taskId: "convert-3",
+      taskIds: ["gen-1", "rig-2", "convert-3"],
+      credits: 145,
+      import: { kind: "skeletal", mesh: "/Game/Tripo/ACartoonKnight" },
+      warnings: ["no materials found"],
+    });
   });
 
-  it("uploads a local image and passes its file token as the image_to_model input", async () => {
-    const img = join(downloadDir, "ref.png");
-    writeFileSync(img, "png-bytes");
-    const { task } = make(Generate, { imagePath: img, downloadDir, name: "Hero" });
+  it("imports rig=false as a static mesh", async () => {
+    const { task, call } = make(Generate, { prompt: "a crate", rig: false });
+    await task.run();
+    expect(call.mock.calls[0][1]).toMatchObject({ kind: "static", name: "ACrate" });
+  });
+
+  it("picks a fresh job folder and asset name when the name is taken", async () => {
+    await make(Generate, { prompt: "a crate", rig: false }).task.run();
+    const { task, call } = make(Generate, { prompt: "a crate", rig: false });
     const res = await task.run();
-    expect(res.success).toBe(true);
-    const upload = tripo.requests.find((r) => r.path === "/v3/files");
-    expect(upload?.form).toBe(true);
-    expect(tripo.created()[0]).toMatchObject({ path: "/v3/generation/image-to-model", body: { input: "file_abc123" } });
+    expect(res.data?.jobDir).toBe(join(saved, "ACrate_2"));
+    expect(call.mock.calls[0][1]).toMatchObject({ name: "ACrate_2" });
   });
 
-  it("skips rigging and conversion for rig=false format=glb and imports with kind auto", async () => {
-    const { task, call } = make(Generate, { prompt: "a crate", rig: false, format: "glb", downloadDir });
-    const res = await task.run();
+  it("returns pending with the resume call when make outlasts waitSec, and resume imports it", async () => {
+    process.env.FAKE_TRIPO_DELAY_MS = "2500";
+    const first = make(Generate, { prompt: "a knight", waitSec: 0.3 });
+    const res = await first.task.run();
     expect(res.success).toBe(true);
-    expect(tripo.created().map((c) => c.path)).toEqual(["/v3/generation/text-to-model"]);
-    expect(call.mock.calls[0][1]).toMatchObject({ kind: "auto", filePath: join(downloadDir, "ACrate.glb") });
-  });
+    const jobDir = join(saved, "AKnight");
+    expect(res.data).toMatchObject({
+      status: "pending",
+      jobDir,
+      taskIds: ["gen-1"],
+      resume: { action: "generate", resume: jobDir },
+    });
+    expect(res.data?.message).toContain(`tripo(action="generate", resume=${JSON.stringify(jobDir)})`);
+    expect(res.data?.message).toContain('args=["task","get","gen-1"]');
+    expect(first.call).not.toHaveBeenCalled();
 
-  it("returns the generation task id at once with wait=false", async () => {
+    const second = make(Generate, { resume: jobDir, waitSec: 15 });
+    const done = await second.task.run();
+    expect(done.error?.message).toBeUndefined();
+    expect(done.data).toMatchObject({ status: "imported", modelFile: join(jobDir, "model.fbx") });
+    expect(second.call.mock.calls[0][1]).toMatchObject({ kind: "skeletal", name: "AKnight", filePath: join(jobDir, "model.fbx") });
+  }, 20000);
+
+  it("returns pending at once with wait=false", async () => {
+    process.env.FAKE_TRIPO_DELAY_MS = "1500";
     const { task, call } = make(Generate, { prompt: "a tree", wait: false });
+    const started = Date.now();
     const res = await task.run();
-    expect(res.data).toMatchObject({ status: "queued", taskId: "text_to_model-1" });
-    expect(tripo.requests.filter((r) => r.method === "GET")).toHaveLength(0);
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(res.data?.status).toBe("pending");
     expect(call).not.toHaveBeenCalled();
-  });
+    // Let the detached fake finish before the temp project goes away.
+    const done = await make(Generate, { resume: res.data!.jobDir, waitSec: 10 }).task.run();
+    expect(done.data?.status).toBe("imported");
+  }, 15000);
 
-  it("fails with a message naming TRIPO_API_KEY when the key is missing", async () => {
-    delete process.env.TRIPO_API_KEY;
-    const { task } = make(Generate, { prompt: "a cat" });
+  it("dryRun passes --dry-run and returns the plan without importing or creating a job", async () => {
+    const { task, call } = make(Generate, { prompt: "a knight", dryRun: true });
     const res = await task.run();
-    expect(res.success).toBe(false);
-    expect(res.error?.message).toContain("TRIPO_API_KEY is not set");
-    expect(tripo.requests).toHaveLength(0);
+    expect(res.success).toBe(true);
+    expect(recorded()[0].argv).toContain("--dry-run");
+    expect(res.data).toMatchObject({ status: "dry_run", plan: { valid: true, generation_credits_estimate: 110 } });
+    expect(call).not.toHaveBeenCalled();
+    expect(existsSync(join(saved, "AKnight"))).toBe(false);
   });
 
-  it("reports Tripo's own error text and the stages so far when a task fails", async () => {
-    tripo.failures.animate_rig = "Model topology is not supported for rigging";
-    const { task, call } = make(Generate, { prompt: "a blob", downloadDir });
+  it("dryRun reports an invalid plan's errors", async () => {
+    process.env.FAKE_TRIPO_MODE = "fail";
+    const res = await make(Generate, { prompt: "a knight", dryRun: true }).task.run();
+    expect(res.success).toBe(false);
+    expect(res.error!.message).toContain("face_limit out of range");
+  });
+
+  it("reports the CLI's error, the task, and how to fetch it when make fails", async () => {
+    process.env.FAKE_TRIPO_MODE = "fail";
+    const { task, call } = make(Generate, { prompt: "a blob" });
     const res = await task.run();
     expect(res.success).toBe(false);
     const msg = res.error!.message;
-    expect(msg).toContain("Model topology is not supported for rigging");
-    expect(msg).toContain("animate_rig task animate_rig-3 ended failed (error_code 3001)");
-    expect(msg).toContain("generate text_to_model-1 success");
+    expect(msg).toContain("tripo make failed (exit 6): Model topology is not supported for rigging");
+    expect(msg).toContain('args=["task","watch","rig-3","--download"');
     expect(call).not.toHaveBeenCalled();
   });
 
-  it("reports Tripo's error body when task creation is refused", async () => {
-    tripo.createErrors["/v3/generation/text-to-model"] = {
-      status: 403,
-      body: { code: 2010, status: "error", message: "Insufficient credits", suggestion: "Top up your account" },
-    };
-    const { task } = make(Generate, { prompt: "a dragon" });
+  it("names the created tasks when make dies without a result", async () => {
+    process.env.FAKE_TRIPO_MODE = "crash";
+    const res = await make(Generate, { prompt: "a blob" }).task.run();
+    expect(res.error!.message).toContain("ended without a result");
+    expect(res.error!.message).toContain("gen-1");
+  });
+
+  it("imports the unrigged source as static when the chain stops early", async () => {
+    process.env.FAKE_TRIPO_MODE = "stopped-early";
+    const { task, call } = make(Generate, { prompt: "a blob" });
+    const res = await task.run();
+    expect(call.mock.calls[0][1]).toMatchObject({ kind: "static", filePath: join(saved, "ABlob", "source.glb") });
+    expect((res.data?.warnings as string[])[0]).toContain("stopped early");
+  });
+
+  it("keeps the file and names the retry call when the import fails", async () => {
+    const { task } = make(Generate, { prompt: "a knight" }, { success: false, error: new Error("Unknown action import_model") });
     const res = await task.run();
     expect(res.success).toBe(false);
-    expect(res.error!.message).toContain("HTTP 403, code 2010): Insufficient credits Suggestion: Top up your account");
+    expect(res.error!.message).toContain("Unknown action import_model");
+    expect(res.error!.message).toContain('asset(action="import_model", filePath=');
   });
 
-  it("stops when rig-check says the model cannot be rigged", async () => {
-    tripo.outputs.animate_prerigcheck = { riggable: false, rig_type: "others" };
-    const { task } = make(Generate, { prompt: "a rock", downloadDir });
-    const res = await task.run();
-    expect(res.success).toBe(false);
-    expect(res.error!.message).toContain("cannot be rigged (detected others)");
-    expect(tripo.created().map((c) => c.path)).not.toContain("/v3/animations/rig");
-  });
-
-  it("returns a pending result with the continuing call when the wait budget runs out, and import finishes it", async () => {
-    tripo.pollsToFinish = 2;
-    const first = make(Generate, { prompt: "a robot", waitSec: 0, downloadDir });
-    const pending = await first.task.run();
-    expect(pending.success).toBe(true);
-    expect(pending.data).toMatchObject({
-      status: "pending",
-      stage: "generate",
-      taskId: "text_to_model-1",
-      resume: { action: "import", taskId: "text_to_model-1" },
-    });
-    expect(first.call).not.toHaveBeenCalled();
-
-    const second = make(ImportModel, { taskId: "text_to_model-1", downloadDir, name: "Robot" });
-    const done = await second.task.run();
-    expect(done.error?.message).toBeUndefined();
-    expect(done.data).toMatchObject({ status: "imported", taskIds: { generate: "text_to_model-1", convert: "convert_model-4" } });
-    expect(second.call.mock.calls[0][1]).toMatchObject({ kind: "skeletal", name: "Robot" });
-  });
-
-  it("surfaces a core import failure with the downloaded path to retry from", async () => {
-    const { task } = make(Generate, { prompt: "a lamp", rig: false, downloadDir }, { success: false, error: new Error("Unknown action import_model") });
-    const res = await task.run();
-    expect(res.success).toBe(false);
-    expect(res.error!.message).toContain("asset(import_model) failed");
-    expect(res.error!.message).toContain(`tripo(action="import", filePath="${join(downloadDir, "ALamp.fbx")}")`);
-  });
-});
-
-describe("import", () => {
-  it("imports a file on disk through core without calling Tripo", async () => {
-    const { task, call } = make(ImportModel, { filePath: "C:/models/knight.fbx", kind: "skeletal", destination: "/Game/Chars" });
-    const res = await task.run();
-    expect(res.success).toBe(true);
-    expect(tripo.requests).toHaveLength(0);
-    expect(call).toHaveBeenCalledWith("asset.import_model", { filePath: "C:/models/knight.fbx", destination: "/Game/Chars", kind: "skeletal" });
-  });
-
-  it("continues from a rig task straight to conversion", async () => {
-    tripo.tasks.set("rig-x", { task_id: "rig-x", type: "animate_rig", body: {}, polls: 5 });
-    const { task } = make(ImportModel, { taskId: "rig-x", downloadDir, name: "Knight" });
-    const res = await task.run();
-    expect(res.success).toBe(true);
-    expect(tripo.created()).toEqual([{ path: "/v3/models/convert", body: expect.objectContaining({ input: "rig-x", format: "FBX" }) }]);
-  });
-});
-
-describe("status and setup", () => {
-  it("status reads one task without waiting", async () => {
-    tripo.tasks.set("t1", { task_id: "t1", type: "animate_rig", body: {}, polls: 5, fail: "Rig failed: no humanoid detected" });
-    const { task } = make(Status, { taskId: "t1" });
-    const res = await task.run();
-    expect(res.data).toMatchObject({ taskId: "t1", status: "failed", done: true, errorCode: 3001 });
-    expect(res.data!.error).toContain("Rig failed: no humanoid detected");
-  });
-
-  it("setup reads the balance", async () => {
-    const { task } = make(Setup, {});
-    const res = await task.run();
-    expect(res.data).toMatchObject({ keyAccepted: true, balance: 1200, frozen: 200, available: 1000 });
-  });
-
-  it("setup names the variable when the key is missing", async () => {
-    delete process.env.TRIPO_API_KEY;
-    const { task } = make(Setup, {});
-    const res = await task.run();
-    expect(res.success).toBe(false);
-    expect(res.error!.message).toMatch(/^TRIPO_API_KEY is not set/);
+  it("requires exactly one of prompt, images or task", async () => {
+    const res = await make(Generate, { prompt: "a", task: "b" }).task.run();
+    expect(res.error!.message).toContain("exactly one of prompt, images or task");
   });
 });

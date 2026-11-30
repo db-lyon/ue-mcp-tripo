@@ -1,4 +1,7 @@
 node_modules/
 dist/
+# Generated from `tripo docs` by scripts/gen-docs.mjs during the build.
+knowledge/
+skills/
 *.log
 .DS_Store
