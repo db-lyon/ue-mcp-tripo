@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tripo</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --t-bg: var(--color-background-primary, transparent);
+    --t-bg2: var(--color-background-secondary, rgba(127, 127, 127, 0.08));
+    --t-text: var(--color-text-primary, CanvasText);
+    --t-muted: var(--color-text-secondary, GrayText);
+    --t-border: var(--color-border-primary, rgba(127, 127, 127, 0.35));
+    --t-accent: var(--color-text-info, #3b82f6);
+    --t-danger: var(--color-text-danger, #d14343);
+    --t-ok: var(--color-text-success, #2f9e5a);
+    --t-radius: var(--border-radius-md, 6px);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 16px;
+    background: var(--t-bg);
+    color: var(--t-text);
+    font-family: var(--font-sans, system-ui, sans-serif);
+    font-size: var(--font-text-sm-size, 14px);
+    line-height: 1.45;
+  }
+  h2 { font-size: var(--font-heading-xs-size, 15px); margin: 0 0 6px; }
+  section { padding: 14px 0; border-top: 1px solid var(--t-border); }
+  section:first-of-type { border-top: 0; padding-top: 0; }
+  p { margin: 0 0 8px; }
+  .muted { color: var(--t-muted); }
+  #account[data-state="ok"]::before { content: "\25CF  "; color: var(--t-ok); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input, select, button {
+    font: inherit;
+    color: inherit;
+    border: 1px solid var(--t-border);
+    border-radius: var(--t-radius);
+    background: var(--t-bg2);
+    padding: 6px 10px;
+  }
+  input { flex: 1 1 220px; min-width: 0; }
+  button { cursor: pointer; }
+  button.primary { border-color: var(--t-accent); }
+  button:disabled, select:disabled { opacity: 0.55; cursor: default; }
+  a { color: var(--t-accent); }
+  .code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 20px;
+    letter-spacing: 0.12em;
+    padding: 6px 12px;
+    border-radius: var(--t-radius);
+    background: var(--t-bg2);
+    user-select: all;
+  }
+  #error { color: var(--t-danger); margin-top: 10px; }
+</style>
+</head>
+<body>
+  <section>
+    <h2>Account</h2>
+    <p id="account" class="muted">Checking...</p>
+  </section>
+
+  <section>
+    <h2>API key</h2>
+    <p id="keystate" class="muted"></p>
+    <form id="keyform" class="row" autocomplete="off">
+      <input id="apikey" type="password" placeholder="tsk_..." aria-label="Tripo API key" spellcheck="false">
+      <button id="save" type="submit" class="primary">Save</button>
+      <button id="clear" type="button" disabled>Clear</button>
+    </form>
+    <p class="muted" style="margin-top:8px"><a id="getkey" href="#">Get an API key</a></p>
+  </section>
+
+  <section>
+    <h2>Sign in with Tripo</h2>
+    <p class="muted">Approve a one-time code in your browser instead of pasting a key.</p>
+    <div class="row">
+      <select id="region" aria-label="Tripo site">
+        <option value="ov">International</option>
+        <option value="cn">China mainland</option>
+      </select>
+      <button id="signin" type="button" class="primary">Sign in with Tripo</button>
+    </div>
+    <div id="device" hidden style="margin-top:12px">
+      <p>Enter this code on the Tripo page:</p>
+      <div class="row">
+        <span id="code" class="code"></span>
+        <button id="open" type="button">Open sign-in page</button>
+      </div>
+      <p id="pollstate" class="muted" style="margin-top:8px"></p>
+    </div>
+  </section>
+
+  <p id="error" role="alert" hidden></p>
+  <script>/*__BUNDLE__*/</script>
+</body>
+</html>

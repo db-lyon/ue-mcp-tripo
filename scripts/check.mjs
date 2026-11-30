@@ -7,7 +7,7 @@
  *
  * Run after `npm run build`.
  */
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, statSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -43,4 +43,16 @@ if (missing.length) {
   process.exit(1);
 }
 
-console.log(`check: OK - ${classPaths.length} task class_path(s) resolve under dist/.`);
+// Every view the manifest declares is a built file the loader can serve (at most 2 MB).
+const views = Object.entries(parsed.manifest.ui?.views ?? {});
+const badViews = views.filter(([, v]) => {
+  const file = join(root, v.entry);
+  return !existsSync(file) || statSync(file).size > 2 * 1024 * 1024;
+});
+if (badViews.length) {
+  console.error(`check: ${badViews.length} view(s) are missing or over 2 MB:`);
+  for (const [name, v] of badViews) console.error(`  - ${name}: ${v.entry}  (run "npm run build")`);
+  process.exit(1);
+}
+
+console.log(`check: OK - ${classPaths.length} task class_path(s) resolve under dist/, ${views.length} view(s) built.`);
