@@ -1,0 +1,156 @@
+actionPrefix: tripo
+# asset(import_model), which this plugin imports through, ships in 1.4.16-beta.10.
+minServerVersion: 1.4.16-beta.10
+
+# Tripo owns a domain (AI 3D generation, auto-rigging and animation) that fits
+# no built-in category, so it provides its own top-level `tripo` tool. Import
+# into Unreal is core's job: every action that produces a file hands it to
+# asset(action="import_model").
+#
+# Requires TRIPO_API_KEY in the ue-mcp server process environment.
+
+registry:
+  tagline: Prompt or image to a rigged, textured Unreal character with Tripo
+  description: >-
+    Generates a model with Tripo, auto-rigs it with Unreal Mannequin bone names,
+    optionally retargets a preset animation, converts to FBX with embedded
+    textures, and imports it through ue-mcp core as a skeletal mesh.
+  category: asset
+  tags: [tripo, ai-3d, text-to-3d, image-to-3d, rigging, skeletal-mesh]
+
+provides:
+  tripo:
+    description: >-
+      Tripo AI 3D generation into Unreal. Prompt or image to a rigged, textured
+      skeletal mesh (or a static mesh with rig=false), imported through
+      asset(import_model). Needs TRIPO_API_KEY in the server environment.
+    actions:
+      generate:
+        task: tripo.generate
+        effect: mutate
+        description: >-
+          Prompt or image to an imported Unreal asset. Runs Tripo generation, then
+          with rig=true (default) rig-check, rig (Unreal Mannequin bone names for
+          bipeds), an optional preset animation, FBX conversion with embedded
+          textures, download and asset(import_model, kind=skeletal). Pass exactly
+          one of prompt, imagePath or imageUrl. Returns every stage's task id and
+          progress. When waitSec runs out it returns status=pending and the import
+          call that continues. wait=false returns the generation task id at once.
+        schema:
+          prompt:              { type: string, description: "Text prompt, up to 1024 characters" }
+          imagePath:           { type: string, description: "Local png, jpg or webp to upload" }
+          imageUrl:            { type: string, description: "Public image URL" }
+          model:               { type: string, description: "Tripo generation model (default v3.1-20260211)" }
+          negativePrompt:      { type: string }
+          texture:             { type: boolean, description: "Default true" }
+          pbr:                 { type: boolean, description: "Default true" }
+          textureQuality:      { type: string, description: "fast | standard | detailed | extreme" }
+          geometryQuality:     { type: string, description: "standard | detailed" }
+          faceLimit:           { type: number }
+          quad:                { type: boolean }
+          smartLowPoly:        { type: boolean }
+          autoSize:            { type: boolean }
+          rig:                 { type: boolean, description: "Rig and import as a skeletal mesh (default true)" }
+          rigModel:            { type: string, description: "Rig model (default v3.0-20260909)" }
+          rigType:             { type: string, description: "biped (default) | quadruped | hexapod | octopod | avian | serpentine | aquatic | others" }
+          spec:                { type: string, description: "Bone naming for bipeds: unreal (default) | tripo | mixamo | actorcore | unity | vrm" }
+          animation:           { type: string, description: "One preset, e.g. walk (preset:walk)" }
+          animations:          { type: array, description: "Up to 5 presets" }
+          animateInPlace:      { type: boolean }
+          format:              { type: string, description: "fbx (default, via convert with embedded textures) | glb" }
+          fbxPreset:           { type: string, description: "convert fbx_preset: blender (default) | 3dsmax | mixamo | bake_scale" }
+          textureSize:         { type: number }
+          textureFormat:       { type: string }
+          scaleFactor:         { type: number }
+          pivotToCenterBottom: { type: boolean }
+          wait:                { type: boolean, description: "Default true; false returns the generation task id at once" }
+          waitSec:             { type: number, description: "Wait budget for this call (default 300)" }
+          downloadDir:         { type: string }
+          destination:         { type: string, description: "Content folder (default /Game/Tripo)" }
+          name:                { type: string, description: "Asset name (default from the prompt)" }
+          kind:                { type: string, description: "auto | static | skeletal (default skeletal when rigged)" }
+          importMaterials:     { type: boolean }
+          importTextures:      { type: boolean }
+          importAnimations:    { type: boolean }
+          createPhysicsAsset:  { type: boolean }
+          nanite:              { type: boolean }
+          place:               { type: boolean, description: "Place the import in the level (default false)" }
+          location:            { type: object }
+          rotation:            { type: object }
+          onConflict:          { type: string }
+          save:                { type: boolean }
+
+      status:
+        task: tripo.status
+        effect: read
+        description: >-
+          Read one Tripo task without waiting: type, status, progress, output URLs,
+          credits, and Tripo's error text when it failed.
+        schema:
+          taskId: { type: string, required: true }
+
+      import:
+        task: tripo.import
+        effect: mutate
+        description: >-
+          Finish an existing Tripo task, or import a file, through asset(import_model).
+          taskId may be any stage (generate, rig, retarget, convert); the chain
+          continues from there with the same options as generate. Continuing from a
+          rig-check also needs modelTaskId. filePath skips Tripo.
+        schema:
+          taskId:              { type: string }
+          modelTaskId:         { type: string, description: "Generation task id, needed only when taskId is a rig-check" }
+          filePath:            { type: string, description: "Model file on disk to import" }
+          rig:                 { type: boolean }
+          rigModel:            { type: string }
+          rigType:             { type: string }
+          spec:                { type: string }
+          animation:           { type: string }
+          animations:          { type: array }
+          animateInPlace:      { type: boolean }
+          format:              { type: string }
+          fbxPreset:           { type: string }
+          textureSize:         { type: number }
+          textureFormat:       { type: string }
+          scaleFactor:         { type: number }
+          pivotToCenterBottom: { type: boolean }
+          waitSec:             { type: number }
+          downloadDir:         { type: string }
+          destination:         { type: string }
+          name:                { type: string }
+          kind:                { type: string }
+          importMaterials:     { type: boolean }
+          importTextures:      { type: boolean }
+          importAnimations:    { type: boolean }
+          createPhysicsAsset:  { type: boolean }
+          nanite:              { type: boolean }
+          place:               { type: boolean }
+          location:            { type: object }
+          rotation:            { type: object }
+          onConflict:          { type: string }
+          save:                { type: boolean }
+
+      setup:
+        task: tripo.setup
+        effect: read
+        description: >-
+          Check that TRIPO_API_KEY is set and accepted, and read the account's
+          credit balance (balance, frozen, available).
+        schema: {}
+
+tasks:
+  tripo.generate:
+    class_path: tasks/Generate
+    description: "Prompt or image to a rigged, textured asset imported through core"
+  tripo.status:
+    class_path: tasks/Status
+    description: "Read one Tripo task without waiting"
+  tripo.import:
+    class_path: tasks/ImportModel
+    description: "Finish a Tripo task from any stage, or import a file, through core"
+  tripo.setup:
+    class_path: tasks/Setup
+    description: "Check the Tripo key and balance"
+
+knowledge:
+  tripo: knowledge/tripo.md

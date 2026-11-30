@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+
+  # Publishes when package.json names a version npm does not have yet.
+  # Trusted publishing: no NPM_TOKEN secret. Register this repository and
+  # workflow as the package's trusted publisher on npmjs.com once.
+  publish:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - run: npm install -g npm@latest
+      - id: version
+        run: |
+          v=$(node -p "require('./package.json').version")
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if ! npm view ue-mcp-tripo name >/dev/null 2>&1; then
+            # Trusted publishing cannot create a package; the first version is published by hand.
+            echo "::notice::ue-mcp-tripo is not on npm yet; publish the first version by hand."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif npm view "ue-mcp-tripo@$v" version >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.version.outputs.exists == 'false'
+        run: npm ci && npm publish --access public --provenance
