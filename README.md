@@ -6,7 +6,7 @@ The plugin pins an exact tripo-cli version as a dependency and runs it from its 
 
 ## Requirements
 
-- ue-mcp 1.4.16-beta.10 or later
+- ue-mcp 1.4.16-beta.11 or later
 - A Tripo account with credits
 
 ## Install
@@ -15,13 +15,16 @@ The plugin pins an exact tripo-cli version as a dependency and runs it from its 
 ue-mcp plugin install tripo
 ```
 
-Sign in through the CLI's device login, which works without a terminal. It prints a URL and a one-time code; authorize in the browser, then run the same call again to finish:
+In Studio, Settings > Plugins shows a Tripo API key field and a Sign in button.
+
+Agents and other clients sign in with two calls. `login_start` returns a URL and a one-time code to open in a browser; `login_poll` returns `pending`, `done`, `expired` or `error` and finishes the sign-in once the code is approved. `login_status` reports whether Tripo calls are signed in.
 
 ```
-tripo(action="cli", args=["login", "--region", "ov", "--no-wait"])
+tripo(action="login_start")
+tripo(action="login_poll")
 ```
 
-Use `--region cn` for an account on the China site. Setting `TRIPO_API_KEY` in the ue-mcp server environment works too, and takes priority over a stored login. Confirm the key, network and balance with:
+`login_start` takes `region="cn"` for an account on the China site. `TRIPO_API_KEY` in the ue-mcp server environment takes priority over a stored sign-in. Confirm the key, network and balance with:
 
 ```
 tripo(action="cli", args=["doctor"])
