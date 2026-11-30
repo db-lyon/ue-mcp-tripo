@@ -1,14 +1,27 @@
 actionPrefix: tripo
-# asset(import_model), which generate imports through, ships in 1.4.16-beta.10.
-minServerVersion: 1.4.16-beta.10
+# asset(import_model), which generate imports through, ships in 1.4.16-beta.10;
+# plugin credentials (auth) ship in 1.4.16-beta.11.
+minServerVersion: 1.4.16-beta.11
 
 # Tripo owns a domain (AI 3D generation, rigging and animation) that fits no
 # built-in category, so the plugin provides its own `tripo` tool. Every Tripo
 # call goes through the tripo-cli version pinned in package.json; import into
 # Unreal is core's job, asset(action="import_model").
 #
-# Auth: `tripo login` (stored in ~/.tripo) or TRIPO_API_KEY in the server
-# environment.
+# Auth: the `auth` block below lets core store TRIPO_API_KEY (Studio's plugin
+# settings) and drive the browser sign-in through login_start, login_poll and
+# login_status. A sign-in made with `tripo login` (stored in ~/.tripo) works
+# too, and TRIPO_API_KEY in the server environment takes priority.
+
+auth:
+  secrets:
+    - name: TRIPO_API_KEY
+      label: Tripo API key
+      url: https://developers.tripo3d.ai/en/keys
+  login:
+    start: login_start
+    poll: login_poll
+    status: login_status
 
 registry:
   tagline: Prompt or image to a rigged, textured Unreal character with Tripo
@@ -26,7 +39,8 @@ provides:
       Tripo AI 3D generation into Unreal, through the pinned tripo-cli.
       generate turns a prompt, image or task into an imported asset; cli runs
       any tripo command (doctor, balance, task, anim, mesh, model, ...) and
-      returns its JSON. Sign in with tripo(action="cli", args=["login","--region","ov","--no-wait"])
+      returns its JSON. Not signed in: call login_status, then login_start
+      (show the user the url and code) and login_poll until it returns done,
       or set TRIPO_API_KEY.
     actions:
       generate:
@@ -89,7 +103,43 @@ provides:
           args:       { type: array, required: true, description: "tripo arguments, without the binary name" }
           timeoutSec: { type: number, description: "Stop the CLI after this many seconds (default 300)" }
 
+      login_start:
+        task: tripo.login_start
+        effect: mutate
+        description: >-
+          Start Tripo's browser sign-in without blocking. Returns the url to
+          open, the one-time code to enter there, when it expires and how long
+          to wait before login_poll. Calling it again while a sign-in is
+          pending returns the same code.
+        schema:
+          region: { type: string, description: "ov (international, default) | cn (China mainland); the site the account is on" }
+
+      login_poll:
+        task: tripo.login_poll
+        effect: mutate
+        description: >-
+          Check the sign-in login_start began, and finish it once the user
+          approved. Returns state pending | done | expired | error.
+        schema: {}
+
+      login_status:
+        task: tripo.login_status
+        effect: read
+        description: >-
+          Whether Tripo calls are signed in, from `tripo whoami`. Returns
+          signedIn and, when signed in, the account the key comes from.
+        schema: {}
+
 tasks:
+  tripo.login_start:
+    class_path: tasks/LoginStart
+    description: "Start the Tripo browser sign-in"
+  tripo.login_poll:
+    class_path: tasks/LoginPoll
+    description: "Finish or check the Tripo sign-in"
+  tripo.login_status:
+    class_path: tasks/LoginStatus
+    description: "Whether Tripo is signed in"
   tripo.generate:
     class_path: tasks/Generate
     description: "Prompt, image or task to an asset imported through core"
