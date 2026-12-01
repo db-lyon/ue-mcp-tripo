@@ -97,8 +97,11 @@ registry:
     Runs Tripo's own CLI from ue-mcp: one call generates a model, rigs it with
     Unreal Mannequin bone names, optionally adds a preset animation and
     imports it as a skeletal mesh, with a credit estimate before anything is
-    spent. Turnaround images are prepared for multiview. Every other CLI
-    command is available through a passthrough.
+    spent. Loadouts bundle settings by subject (humanoid, creature, prop,
+    hero-prop, environment), and a project can override them or add its own.
+    Turnaround images are prepared for multiview, and garments can be split
+    from the body before rigging. Every other CLI command is available
+    through a passthrough.
   category: asset
   tags: [tripo, ai-3d, text-to-3d, image-to-3d, rigging, skeletal-mesh]
 
