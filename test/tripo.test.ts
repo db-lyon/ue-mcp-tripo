@@ -14,7 +14,9 @@ import LoginPoll from "../src/tasks/LoginPoll.js";
 import AuthStatus from "../src/tasks/AuthStatus.js";
 import SetKey from "../src/tasks/SetKey.js";
 import ClearKey from "../src/tasks/ClearKey.js";
-import Generate, { chainFor, makeArgs } from "../src/tasks/Generate.js";
+import Generate, { chainFor, linkExpiry, makeArgs } from "../src/tasks/Generate.js";
+import PrepareImages from "../src/tasks/PrepareImages.js";
+import { drawFigure } from "./helpers/figures.js";
 
 const FAKE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-tripo.mjs");
 
@@ -46,8 +48,13 @@ function recorded(): Array<{ argv: string[]; cwd: string; apiKey: string | null 
   return readFileSync(recordFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
 }
 
+/** The `tripo make` that generate really ran, not its dry-run pre-flight. */
+function makeRun() {
+  return recorded().find((r) => r.argv[0] === "make" && !r.argv.includes("--dry-run"))!;
+}
+
 beforeEach(() => {
-  projectDir = mkdtempSync(join(tmpdir(), "tripo-proj-"));
+  projectDir =mkdtempSync(join(tmpdir(), "tripo-proj-"));
   saved = join(projectDir, "Saved", "Tripo");
   recordFile = join(projectDir, "record.jsonl");
   process.env.UE_MCP_TRIPO_CLI = FAKE;
@@ -126,40 +133,53 @@ describe("cli passthrough", () => {
 });
 
 describe("generate args", () => {
-  it("defaults to a rigged Unreal biped with PBR and FBX", () => {
+  it("defaults to a rigged Unreal biped as GLB with PBR and the cheapest priced model", () => {
     expect(makeArgs({ prompt: "a knight", animation: "walk" }, "/out")).toEqual([
       "make", "a knight",
       "--for", "anim",
-      "--then", "rig-check,rig:rig_type=biped,spec=unreal,retarget:animation=preset:walk,convert:fbx",
+      "--then", "rig-check,rig:rig_type=biped,spec=unreal,out_format=glb,retarget:animation=preset:walk,out_format=glb",
       "-p", "pbr=true",
+      "--model", "H3.1",
       "-o", "/out",
       "--json", "--yes", "--no-open",
     ]);
   });
 
-  it("uses game-pc and only convert:fbx for rig=false", () => {
-    expect(makeArgs({ prompt: "a crate", rig: false }, "/out").slice(0, 6)).toEqual(["make", "a crate", "--for", "game-pc", "--then", "convert:fbx"]);
+  it("runs convert:fbx last, and only for format=fbx", () => {
+    expect(chainFor({ format: "fbx", animation: "walk" })).toBe(
+      "rig-check,rig:rig_type=biped,spec=unreal,out_format=glb,retarget:animation=preset:walk,out_format=glb,convert:fbx",
+    );
+    expect(chainFor({ animation: "walk" })).not.toContain("convert");
+    expect(makeArgs({ prompt: "a crate", rig: false, format: "fbx" }, "/out").slice(0, 4)).toEqual(["make", "a crate", "--then", "convert:fbx"]);
   });
 
-  it("drops --for and --then for rig=false format=glb", () => {
-    expect(makeArgs({ prompt: "a crate", rig: false, format: "glb" }, "/out")).toEqual([
-      "make", "a crate", "-p", "pbr=true", "-o", "/out", "--json", "--yes", "--no-open",
+  it("never picks a --for scenario but anim, so no premium texture or model default sneaks in", () => {
+    const args = makeArgs({ prompt: "a crate", rig: false, format: "fbx" }, "/out");
+    expect(args).not.toContain("game-pc");
+    expect(args).not.toContain("--for");
+    expect(args.join(" ")).not.toMatch(/texture_quality|geometry_quality|P2/);
+  });
+
+  it("sends only the model and PBR for rig=false format=glb, and a premium model only when asked", () => {
+    expect(makeArgs({ prompt: "a crate", rig: false }, "/out")).toEqual([
+      "make", "a crate", "-p", "pbr=true", "--model", "H3.1", "-o", "/out", "--json", "--yes", "--no-open",
     ]);
+    expect(makeArgs({ prompt: "a crate", rig: false, model: "P2" }, "/out")).toContain("P2");
+    expect(makeArgs({ prompt: "a crate", rig: false, model: "P2" }, "/out")).not.toContain("H3.1");
   });
 
   it("leaves rig type and spec to rig-check with rigType=auto, and skips spec for other body types", () => {
-    expect(chainFor({ rigType: "auto" })).toBe("rig-check,rig,convert:fbx");
+    expect(chainFor({ rigType: "auto" })).toBe("rig-check,rig:out_format=glb");
     expect(chainFor({ rigType: "quadruped", animation: "preset:quadruped:walk" })).toBe(
-      "rig-check,rig:rig_type=quadruped,retarget:animation=preset:quadruped:walk,convert:fbx",
+      "rig-check,rig:rig_type=quadruped,out_format=glb,retarget:animation=preset:quadruped:walk,out_format=glb",
     );
   });
 
-  it("continues a task ref without --for, with an optional PBR texture step, model and extra params", () => {
-    expect(makeArgs({ task: "abc", retexture: true, model: "H3.1", params: ["face_limit=20000"] }, "/out")).toEqual([
+  it("continues a task ref without --for or a default model, with an optional PBR texture step and extra params", () => {
+    expect(makeArgs({ task: "abc", retexture: true, format: "fbx", params: ["face_limit=20000"] }, "/out")).toEqual([
       "make", "abc",
-      "--then", "texture:pbr=true,rig-check,rig:rig_type=biped,spec=unreal,convert:fbx",
+      "--then", "texture:pbr=true,rig-check,rig:rig_type=biped,spec=unreal,out_format=glb,convert:fbx",
       "-p", "pbr=true",
-      "--model", "H3.1",
       "-p", "face_limit=20000",
       "-o", "/out",
       "--json", "--yes", "--no-open",
@@ -176,6 +196,8 @@ describe("the real pinned tripo-cli", () => {
   it.each([
     { prompt: "a knight", animation: "walk" },
     { prompt: "a crate", rig: false },
+    { prompt: "a crate", rig: false, format: "fbx" },
+    { prompt: "a knight", format: "fbx" },
     { prompt: "a fox", rigType: "quadruped" },
     { task: "1ec04de3-5a0b-4e1c-9d1e-2f6a7b8c9d0e", retexture: true },
   ])("validates generate's make args for %o", async (o) => {
@@ -186,8 +208,39 @@ describe("the real pinned tripo-cli", () => {
     const plan = res.data!.plan as { valid: boolean; steps: Array<{ name: string; payload: Record<string, unknown> }> };
     expect(plan.valid).toBe(true);
     const rig = plan.steps.find((s) => s.name === "rig");
-    if (o.rig !== false && !o.rigType) expect(rig?.payload).toMatchObject({ rig_type: "biped", spec: "unreal" });
+    if (o.rig !== false && !o.rigType) expect(rig?.payload).toMatchObject({ rig_type: "biped", spec: "unreal", out_format: "glb" });
     if (o.prompt) expect(plan.steps[0].payload.pbr).toBe(true);
+    if (o.prompt) {
+      // The cheapest priced model, and none of the premium options.
+      expect(plan.steps[0].payload.model).toBe("v3.1-20260211");
+      expect(plan.steps[0].payload).not.toHaveProperty("texture_quality");
+      expect(plan.steps[0].payload).not.toHaveProperty("geometry_quality");
+    }
+    const convert = plan.steps.findIndex((s) => s.name === "convert");
+    if (o.format === "fbx") expect(convert).toBe(plan.steps.length - 1);
+    else expect(convert).toBe(-1);
+    expect(res.data!.creditEstimate).toHaveProperty("credits");
+  }, 30000);
+});
+
+describe("the real pinned tripo-cli with a turnaround", () => {
+  it("reads each prepared file as its view and plans a multiview run, offline", async () => {
+    delete process.env.UE_MCP_TRIPO_CLI;
+    delete process.env.TRIPO_API_KEY;
+    const box = { left: 350, top: 100, width: 300, height: 800 };
+    const views = {
+      front: await drawFigure(join(projectDir, "a.png"), { box }),
+      right: await drawFigure(join(projectDir, "b.png"), { box }),
+      left: await drawFigure(join(projectDir, "c.png"), { box }),
+    };
+    const res = await make(Generate, { views, rig: false, dryRun: true }).task.run();
+    expect(res.error?.message).toBeUndefined();
+    const plan = res.data!.plan as { valid: boolean; pending_uploads: string[]; steps: Array<{ name: string; payload: { input?: unknown } }> };
+    expect(plan.valid).toBe(true);
+    expect(plan.steps[0].name).toBe("multiview-to-model");
+    // front, left, right in view order, each uploaded from its view-named file.
+    expect(plan.pending_uploads.map((p) => p.replace(/\\/g, "/").split("/").pop())).toEqual(["front.png", "left.png", "right.png"]);
+    expect(JSON.stringify(plan.steps[0].payload)).toMatch(/front[\s\S]*left[\s\S]*right/);
   }, 30000);
 });
 
@@ -203,18 +256,19 @@ describe("generate", () => {
     expect(res.error?.message).toBeUndefined();
 
     const jobDir = join(saved, "ACartoonKnight");
-    const [run] = recorded();
+    const run = makeRun();
     expect(run.cwd).toBe(saved);
     expect(run.argv).toEqual([
       "make", "a cartoon knight",
       "--for", "anim",
-      "--then", "rig-check,rig:rig_type=biped,spec=unreal,retarget:animation=preset:walk,convert:fbx",
+      "--then", "rig-check,rig:rig_type=biped,spec=unreal,out_format=glb,retarget:animation=preset:walk,out_format=glb",
       "-p", "pbr=true",
+      "--model", "H3.1",
       "-o", jobDir,
       "--json", "--yes", "--no-open",
     ]);
 
-    const modelFile = join(jobDir, "model.fbx");
+    const modelFile = join(jobDir, "model.glb");
     expect(call).toHaveBeenCalledTimes(1);
     expect(call).toHaveBeenCalledWith("asset.import_model", {
       filePath: modelFile,
@@ -229,12 +283,66 @@ describe("generate", () => {
       name: "ACartoonKnight",
       jobDir,
       modelFile,
-      taskId: "convert-3",
-      taskIds: ["gen-1", "rig-2", "convert-3"],
-      credits: 145,
+      taskId: "rig-2",
+      taskIds: ["gen-1", "rig-2"],
+      credits: 140,
       import: { kind: "skeletal", mesh: "/Game/Tripo/ACartoonKnight" },
       warnings: ["no materials found"],
     });
+  });
+
+  it("saves the raw GLB and preview with task get --download and returns the paths and link expiry", async () => {
+    const { task } = make(Generate, { prompt: "a cartoon knight", format: "fbx" });
+    const res = await task.run();
+    const jobDir = join(saved, "ACartoonKnight");
+    const get = recorded().find((r) => r.argv[0] === "task" && r.argv[1] === "get")!;
+    expect(get.argv.slice(0, 5)).toEqual(["task", "get", "gen-1", "--download", "-o"]);
+    expect(get.argv[5]).toBe(join(jobDir, "source"));
+    expect(res.data).toMatchObject({
+      glb: join(jobDir, "source", "model.glb"),
+      preview: join(jobDir, "source", "preview.png"),
+      modelFile: join(jobDir, "model.fbx"),
+      downloadLinks: { expiresAt: new Date(1900000000 * 1000).toISOString() },
+    });
+    expect(existsSync(join(jobDir, "source", "model.glb"))).toBe(true);
+    // The convert ran last, after the generation and rig steps.
+    expect(makeRun().argv[makeRun().argv.indexOf("--then") + 1].endsWith(",convert:fbx")).toBe(true);
+  });
+
+  it("falls back to about 8 days when the links carry no expiry", () => {
+    const now = Date.UTC(2026, 0, 1);
+    expect(linkExpiry({ model: "https://x/m.glb" }, now)).toEqual({ expiresAt: new Date(now + 8 * 86400_000).toISOString(), fromApi: false });
+    expect(linkExpiry({ a: "https://x/m.glb?X-Amz-Date=20260101T000000Z&X-Amz-Expires=3600" }, now)).toEqual({
+      expiresAt: "2026-01-01T01:00:00.000Z",
+      fromApi: true,
+    });
+  });
+
+  it("lists the exact settings and the credit estimate in every result", async () => {
+    const res = await make(Generate, { prompt: "a knight" }).task.run();
+    expect(res.data).toMatchObject({
+      settings: { model: "H3.1", modelChoice: expect.stringContaining("default"), format: "glb", pbr: true, rig: true, spec: "unreal" },
+      creditEstimate: { credits: 110, scope: expect.stringContaining("Rig, retarget") },
+    });
+    const dry = await make(Generate, { prompt: "a knight", dryRun: true }).task.run();
+    expect(dry.data).toMatchObject({
+      settings: { model: "H3.1", format: "glb", command: expect.stringContaining("--model H3.1") },
+      creditEstimate: { credits: 110 },
+      message: expect.stringContaining("110 credits"),
+    });
+  });
+
+  it("returns a ready import call instead of throwing when the core import has no registry", async () => {
+    const { task, call } = make(Generate, { prompt: "a knight", place: true });
+    call.mockRejectedValue(new Error('Cannot resolve task "asset.import_model" — no registry in context'));
+    const res = await task.run();
+    const modelFile = join(saved, "AKnight", "model.glb");
+    expect(res.success).toBe(true);
+    expect(res.data).toMatchObject({ status: "generated", modelFile, credits: 140, importError: expect.stringContaining("no registry") });
+    expect(res.data?.importCall).toBe(
+      `asset(action="import_model", filePath=${JSON.stringify(modelFile)}, kind="skeletal", destination="/Game/Tripo", name="AKnight", place=true)`,
+    );
+    expect(res.data?.message).toContain(res.data!.importCall as string);
   });
 
   it("imports rig=false as a static mesh", async () => {
@@ -270,8 +378,8 @@ describe("generate", () => {
     const second = make(Generate, { resume: jobDir, waitSec: 15 });
     const done = await second.task.run();
     expect(done.error?.message).toBeUndefined();
-    expect(done.data).toMatchObject({ status: "imported", modelFile: join(jobDir, "model.fbx") });
-    expect(second.call.mock.calls[0][1]).toMatchObject({ kind: "skeletal", name: "AKnight", filePath: join(jobDir, "model.fbx") });
+    expect(done.data).toMatchObject({ status: "imported", modelFile: join(jobDir, "model.glb") });
+    expect(second.call.mock.calls[0][1]).toMatchObject({ kind: "skeletal", name: "AKnight", filePath: join(jobDir, "model.glb") });
   }, 20000);
 
   it("returns pending at once with wait=false", async () => {
@@ -298,10 +406,18 @@ describe("generate", () => {
   });
 
   it("dryRun reports an invalid plan's errors", async () => {
-    process.env.FAKE_TRIPO_MODE = "fail";
+    process.env.FAKE_TRIPO_MODE = "invalid-plan";
     const res = await make(Generate, { prompt: "a knight", dryRun: true }).task.run();
     expect(res.success).toBe(false);
     expect(res.error!.message).toContain("face_limit out of range");
+  });
+
+  it("refuses to submit a plan the pre-flight dry run rejects", async () => {
+    process.env.FAKE_TRIPO_MODE = "invalid-plan";
+    const res = await make(Generate, { prompt: "a knight" }).task.run();
+    expect(res.success).toBe(false);
+    expect(res.error!.message).toContain("nothing was submitted");
+    expect(makeRun()).toBeUndefined();
   });
 
   it("reports the CLI's error, the task, and how to fetch it when make fails", async () => {
@@ -330,17 +446,70 @@ describe("generate", () => {
     expect((res.data?.warnings as string[])[0]).toContain("stopped early");
   });
 
-  it("keeps the file and names the retry call when the import fails", async () => {
+  it("keeps the file and returns the retry call when the import fails", async () => {
     const { task } = make(Generate, { prompt: "a knight" }, { success: false, error: new Error("Unknown action import_model") });
     const res = await task.run();
-    expect(res.success).toBe(false);
-    expect(res.error!.message).toContain("Unknown action import_model");
-    expect(res.error!.message).toContain('asset(action="import_model", filePath=');
+    expect(res.success).toBe(true);
+    expect(res.data).toMatchObject({ status: "generated", importError: "Unknown action import_model" });
+    expect(res.data?.importCall).toContain('asset(action="import_model", filePath=');
   });
 
-  it("requires exactly one of prompt, images or task", async () => {
+  it("requires exactly one of prompt, images, views or task", async () => {
     const res = await make(Generate, { prompt: "a", task: "b" }).task.run();
-    expect(res.error!.message).toContain("exactly one of prompt, images or task");
+    expect(res.error!.message).toContain("exactly one of prompt, images, views or task");
+  });
+});
+
+describe("turnaround input", () => {
+  async function views() {
+    const front = await drawFigure(join(projectDir, "hero_front.png"), { box: { left: 350, top: 100, width: 300, height: 800 } });
+    const back = await drawFigure(join(projectDir, "hero_back.png"), { box: { left: 350, top: 100, width: 300, height: 800 } });
+    return { front, back };
+  }
+
+  it("prepares the views into the job folder and passes them to make by view-keyed file name", async () => {
+    const v = await views();
+    const res = await make(Generate, { views: v, rig: false }).task.run();
+    expect(res.error?.message).toBeUndefined();
+    const jobDir = join(saved, "HeroFront");
+    expect(makeRun().argv.slice(0, 3)).toEqual(["make", join(jobDir, "views", "front.png"), join(jobDir, "views", "back.png")]);
+    expect(res.data).toMatchObject({ preparedImages: { outDir: join(jobDir, "views"), canvas: 1600 } });
+    expect(existsSync(join(jobDir, "views", "front.png"))).toBe(true);
+    expect(readFileSync(v.front).length).toBeGreaterThan(0);
+  });
+
+  it("names unnamed images by position in front, left, back, right order", async () => {
+    const a = await drawFigure(join(projectDir, "a.png"), { box: { left: 350, top: 100, width: 300, height: 800 } });
+    const b = await drawFigure(join(projectDir, "b.png"), { box: { left: 350, top: 100, width: 300, height: 800 } });
+    await make(Generate, { images: [a, b], rig: false, dryRun: true }).task.run();
+    const jobDir = join(saved, "A");
+    expect(recorded()[0].argv.slice(0, 3)).toEqual(["make", join(jobDir, "views", "front.png"), join(jobDir, "views", "left.png")]);
+  });
+
+  it("prepareImages=false sends the originals, copied under their view names", async () => {
+    const v = await views();
+    const res = await make(Generate, { views: v, rig: false, prepareImages: false }).task.run();
+    const jobDir = join(saved, "HeroFront");
+    expect(makeRun().argv.slice(1, 3)).toEqual([join(jobDir, "views", "front.png"), join(jobDir, "views", "back.png")]);
+    expect(readFileSync(join(jobDir, "views", "front.png"))).toEqual(readFileSync(v.front));
+    expect(res.data?.preparedImages).toBeUndefined();
+  });
+
+  it("refuses a turnaround with no front view before anything runs", async () => {
+    const v = await views();
+    const res = await make(Generate, { views: { back: v.back, left: v.front }, rig: false }).task.run();
+    expect(res.success).toBe(false);
+    expect(res.error!.message).toContain("needs a front view");
+    expect(recorded()).toHaveLength(0);
+  });
+
+  it("prepare_images writes the views without calling the CLI", async () => {
+    const v = await views();
+    const res = await make(PrepareImages, { views: v, name: "Hero" }).task.run();
+    expect(res.error?.message).toBeUndefined();
+    const outDir = join(saved, "Hero", "views");
+    expect(res.data).toMatchObject({ outDir, files: { front: join(outDir, "front.png"), back: join(outDir, "back.png") }, canvas: 1600 });
+    expect(recorded()).toHaveLength(0);
   });
 });
 

@@ -32,9 +32,10 @@ registry:
   tagline: Prompt or image to a rigged, textured Unreal character with Tripo
   description: >-
     Runs Tripo's own CLI from ue-mcp: one call generates a model, rigs it with
-    Unreal Mannequin bone names, optionally adds a preset animation, converts
-    it to FBX and imports it as a skeletal mesh. Every other CLI command is
-    available through a passthrough.
+    Unreal Mannequin bone names, optionally adds a preset animation and
+    imports it as a skeletal mesh, with a credit estimate before anything is
+    spent. Turnaround images are prepared for multiview. Every other CLI
+    command is available through a passthrough.
   category: asset
   tags: [tripo, ai-3d, text-to-3d, image-to-3d, rigging, skeletal-mesh]
 
@@ -42,7 +43,9 @@ provides:
   tripo:
     description: >-
       Tripo AI 3D generation into Unreal, through the pinned tripo-cli.
-      generate turns a prompt, image or task into an imported asset; cli runs
+      generate turns a prompt, image or task into an imported asset (run it
+      with dryRun=true first to see the cost); prepare_images readies
+      turnaround views for free; cli runs
       any tripo command (doctor, balance, task, anim, mesh, model, ...) and
       returns its JSON. Not signed in: ask the user to open the plugin's
       Settings in Studio, or sign in with
@@ -53,19 +56,28 @@ provides:
         effect: mutate
         visibility: [model]   # the agent's; the settings view never spends credits
         description: >-
-          Prompt, image(s) or task ref to an imported Unreal asset. Runs one
-          `tripo make` with --for anim (rig=true, default) or --for game-pc,
-          a --then chain of rig-check, rig (biped with spec=unreal), an
-          optional retarget preset and convert:fbx, and -p pbr=true, writing
-          to <project>/Saved/Tripo/<name>. Then imports the model with
-          asset(import_model), kind=skeletal when rigged, static otherwise.
-          Returns task ids, credits, the import result and its warnings. When
-          make outlasts waitSec (or wait=false) it returns status=pending and
-          the generate(resume=<jobDir>) call that finishes the import.
-          dryRun=true returns the plan and credit estimate without spending.
+          Spends Tripo credits. Call it with dryRun=true first: that returns
+          the exact settings and the credit estimate for nothing, and the same
+          call without dryRun then generates. Prompt, image(s), turnaround views
+          or task ref to an imported Unreal asset. Runs one `tripo make` with
+          the cheapest priced model (H3.1) unless model is passed, GLB output,
+          and PBR, plus --for anim (rig=true, default) and a --then chain of
+          rig-check, rig (biped with spec=unreal) and an optional retarget
+          preset; convert:fbx runs last only for format=fbx. Output goes to
+          <project>/Saved/Tripo/<name>, with the raw GLB and preview.png saved
+          beside it. Every result lists the settings used and the credit
+          estimate, with the generation task ids and credits spent. The model
+          is then imported with asset(import_model), kind=skeletal when rigged,
+          static otherwise; if that import cannot run, the result is still
+          success with status=generated and the ready asset(import_model) call
+          to make next. When make outlasts waitSec (or wait=false) it returns
+          status=pending and the generate(resume=<jobDir>) call that finishes.
+          Turnaround views are prepared first; see prepare_images.
         schema:
           prompt:             { type: string, description: "Text prompt" }
-          images:             { type: array, description: "Absolute image path(s) or URLs: one image, or 2 to 4 views" }
+          images:             { type: array, description: "Absolute image path(s) or URLs: one image, or 2 to 4 views named front, left, back, right in the file name" }
+          views:              { type: object, description: "Turnaround as a map of view to image path, e.g. {front: ..., left: ..., back: ...}. Front plus at least one other. Prepared before upload." }
+          prepareImages:      { type: boolean, description: "Prepare multiview images before upload (default true); false sends the originals" }
           task:               { type: string, description: "An existing Tripo task id (or @last / @name) to continue from" }
           rig:                { type: boolean, description: "Rig and import as a skeletal mesh (default true)" }
           rigType:            { type: string, description: "biped (default) | quadruped | hexapod | octopod | avian | serpentine | aquatic | others | auto (rig-check decides)" }
@@ -73,14 +85,14 @@ provides:
           animation:          { type: string, description: "One preset animation, e.g. walk or preset:quadruped:walk" }
           retexture:          { type: boolean, description: "Add a texture step first (for an untextured task ref)" }
           pbr:                { type: boolean, description: "PBR textures (default true)" }
-          format:             { type: string, description: "fbx (default, adds convert:fbx) | glb" }
-          model:              { type: string, description: "Generation model, passed as --model" }
-          params:             { type: array, description: "Extra make -p key=value pairs, e.g. [\"face_limit=20000\"]" }
+          format:             { type: string, description: "glb (default) | fbx (adds convert:fbx as the last step)" }
+          model:              { type: string, description: "Generation model, passed as --model. Default H3.1, the cheapest the CLI can price; P2 and P1 only when asked" }
+          params:             { type: array, description: "Extra make -p key=value pairs, e.g. [\"face_limit=20000\"]. Premium options such as texture_quality=detailed go here, only when asked" }
           then:               { type: string, description: "Replace the whole --then chain" }
           name:               { type: string, description: "Asset and job folder name (default from the prompt)" }
           wait:               { type: boolean, description: "Default true; false returns pending at once" }
           waitSec:            { type: number, description: "How long this call waits for make (default 300)" }
-          dryRun:             { type: boolean, description: "Plan and credit estimate only; nothing is spent" }
+          dryRun:             { type: boolean, description: "Run this first. Returns the exact settings and the credit estimate; nothing is spent" }
           resume:             { type: string, description: "jobDir from a pending result: wait for it and import" }
           destination:        { type: string, description: "Content folder (default /Game/Tripo)" }
           kind:               { type: string, description: "auto | static | skeletal (default skeletal when rigged)" }
@@ -94,6 +106,30 @@ provides:
           rotation:           { type: object }
           onConflict:         { type: string }
           save:               { type: boolean }
+
+      prepare_images:
+        task: tripo.prepare_images
+        effect: mutate
+        visibility: [model]
+        description: >-
+          Free. Prepares turnaround views for multiview generation without
+          calling Tripo, so the files can be inspected before credits are
+          spent. Flattens each view onto white, puts all of them on one square
+          canvas (default 1600 px) at one shared scale and baseline so heads
+          and feet line up, fills about 75% of the frame in its limiting
+          dimension, and writes PNGs named front, left, back and right to
+          <project>/Saved/Tripo/<name>/views. Originals are never modified.
+          Refuses a view under 256 px or over 20 MB and a turnaround without a
+          front view plus one other; warns below 1024 px and when a subject
+          touches the image edge. generate runs the same step on its own
+          multiview inputs.
+        schema:
+          views:  { type: object, description: "Map of view to image path: front (required) plus at least one of left, back, right" }
+          images: { type: array, description: "Alternatively 2 to 4 files, named by view in the file name" }
+          name:   { type: string, description: "Folder name under Saved/Tripo (default Turnaround)" }
+          outDir: { type: string, description: "Output folder instead of Saved/Tripo/<name>/views" }
+          canvas: { type: number, description: "Square canvas edge in pixels (default 1600)" }
+          fill:   { type: number, description: "Share of the canvas the subject fills in its limiting dimension (default 0.75)" }
 
       cli:
         task: tripo.cli
@@ -161,6 +197,9 @@ tasks:
   tripo.generate:
     class_path: tasks/Generate
     description: "Prompt, image or task to an asset imported through core"
+  tripo.prepare_images:
+    class_path: tasks/PrepareImages
+    description: "Prepare turnaround views for multiview generation"
   tripo.cli:
     class_path: tasks/Cli
     description: "Run any tripo-cli command and return its JSON"

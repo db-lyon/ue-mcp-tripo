@@ -33,30 +33,46 @@ tripo(action="cli", args=["doctor"])
 
 ## Generate
 
+Generating spends Tripo credits, so run the call with `dryRun=true` first. It returns the exact settings and the credit estimate and spends nothing; the same call without `dryRun` then generates.
+
 ```
+tripo(action="generate", prompt="a stylized knight in plate armor", animation="idle", dryRun=true)
 tripo(action="generate", prompt="a stylized knight in plate armor", animation="idle")
 ```
 
-This runs a single `tripo make` with Unreal defaults, writes its output to `<project>/Saved/Tripo/<name>`, and imports the model with ue-mcp's `asset(action="import_model")`. For the call above, the command is:
+This runs a single `tripo make`, writes its output to `<project>/Saved/Tripo/<name>`, and imports the model with ue-mcp's `asset(action="import_model")`. For the call above, the command is:
 
 ```
 tripo make "a stylized knight in plate armor" --for anim
-  --then "rig-check,rig:rig_type=biped,spec=unreal,retarget:animation=preset:idle,convert:fbx"
-  -p pbr=true -o <project>/Saved/Tripo/AStylizedKnightInPlateArmor --json --yes --no-open
+  --then "rig-check,rig:rig_type=biped,spec=unreal,out_format=glb,retarget:animation=preset:idle,out_format=glb"
+  -p pbr=true --model H3.1 -o <project>/Saved/Tripo/AStylizedKnightInPlateArmor --json --yes --no-open
 ```
 
-The result carries the Tripo task ids, the credits spent, the import result and the import's warnings.
+Defaults are the cheapest the CLI can price: model H3.1, GLB output, PBR textures and standard texture quality. A premium model, `texture_quality=detailed` or `geometry_quality=detailed` is used only when you pass it through `model` or `params`. GLB is the default because the FBX conversion produced tiny scale and cracked meshes that the same task as GLB did not have.
+
+The result lists the settings used and the credit estimate (generation only; rig, retarget, texture and convert steps are billed on top), the Tripo task ids and the credits spent. The raw GLB and `preview.png` are saved to the job folder with `tripo task get --download`, and the result gives their paths and when Tripo's download links expire. If the import cannot run, for example when ue-mcp does not give the plugin access to `asset(import_model)`, the call still succeeds with `status=generated` and the ready `asset(action="import_model", ...)` call to make next.
 
 | Option | Effect |
 |---|---|
-| `prompt`, `images` or `task` | The input: text, one image or 2 to 4 views (absolute paths or URLs), or an existing task id to continue from. |
-| `rig=false` | Uses `--for game-pc` and imports a static mesh. |
+| `prompt`, `images`, `views` or `task` | The input: text, one image or 2 to 4 views (absolute paths or URLs), a map of named turnaround views, or an existing task id to continue from. |
+| `rig=false` | Skips rigging and imports a static mesh. |
 | `rigType` | `biped` (default, with `spec=unreal`), another body type, or `auto` to let rig-check decide. |
 | `animation` | One preset animation, such as `walk`. |
-| `format=glb` | Skips the FBX conversion. |
+| `format=fbx` | Adds `convert:fbx` as the last step. The default is `glb`. |
 | `params`, `model`, `then` | Extra `-p key=value` pairs, a generation model, or a replacement `--then` chain. |
-| `dryRun=true` | Returns the plan and the credit estimate without spending anything. |
+| `dryRun=true` | Returns the settings and the credit estimate without spending anything. |
+| `prepareImages=false` | Sends multiview images as they are instead of preparing them. |
 | `place`, `location`, `destination`, `name`, ... | Passed to `asset(import_model)`. |
+
+### Turnaround images
+
+For a character turnaround, pass `views={front: ..., left: ..., back: ..., right: ...}` (front plus at least one other) or `images` with files named by view. Generate prepares the views before upload and writes them to `<jobDir>/views` as `front.png`, `left.png` and so on, which is how the CLI reads each view. Your originals are not changed. Preparation:
+
+- flattens each view onto white and puts all of them on one 1600 px square canvas;
+- applies one shared scale and one shared baseline, so heads and feet line up across views, with the largest subject filling 75% of the frame in its limiting dimension;
+- refuses a view under 256 px or over 20 MB, and warns below 1024 px and when a subject touches the image edge.
+
+`tripo(action="prepare_images", views={...})` runs the same step on its own, for free, so you can look at the files before spending credits. The plugin's knowledge file has a short guide to making the source images.
 
 A full run takes a few minutes. The call waits up to `waitSec` (default 300); `wait=false` returns at once. If `make` is still running, the result is `status=pending` with a `jobDir`, and `tripo(action="generate", resume="<jobDir>")` waits for it and imports the model. The CLI keeps running on its own in the meantime.
 
