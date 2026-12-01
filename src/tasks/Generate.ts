@@ -7,7 +7,7 @@
  * result is pending and `generate(resume=<jobDir>)` picks it up later; the
  * CLI process keeps running on its own in the meantime.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { UeMcpTask, type TaskResult } from "ue-mcp/task";
@@ -21,6 +21,18 @@ import {
   withAddedFlags,
   workDir,
 } from "../shared/cli.js";
+import { prepareViews, resolveViews, VIEW_KEYS, type PrepareResult } from "../shared/images.js";
+
+/**
+ * The generation model when the caller names none. H3.1 is the cheapest model
+ * the CLI can price (its dry run estimates it), and no --for scenario is used
+ * for non-rigged output because the scenarios raise texture quality and pick
+ * the premium P2 model on their own.
+ */
+export const DEFAULT_MODEL = "H3.1";
+
+/** Download links stay valid about this long when the API does not say. */
+const LINK_LIFETIME_MS = 8 * 24 * 3600 * 1000;
 
 export interface Vec3 { x: number; y: number; z: number; }
 
@@ -41,6 +53,8 @@ const IMPORT_PASS = [
 interface Options {
   prompt?: string;
   images?: string[] | string;
+  views?: Record<string, string>;
+  prepareImages?: boolean;
   task?: string;
   rig?: boolean;
   rigType?: string;
@@ -79,6 +93,27 @@ interface Job {
   pid?: number;
   startedAt: string;
   import: Record<string, unknown>;
+  /** What the pre-flight dry run said this job costs and sends. */
+  plan?: PlanSummary;
+  warnings?: string[];
+  settings?: Record<string, unknown>;
+  prepared?: PrepareSummary;
+}
+
+interface PlanSummary {
+  model?: string;
+  steps: Array<{ name: string; payload: Record<string, unknown> }>;
+  creditEstimate: number | null;
+  notes: string[];
+  warnings: string[];
+}
+
+interface PrepareSummary {
+  outDir: string;
+  files: PrepareResult["files"];
+  canvas: number;
+  scale: number;
+  warnings: string[];
 }
 
 const DEFAULT_WAIT_SEC = 300;
@@ -111,26 +146,33 @@ export function chainFor(o: Options): string {
   if (o.rig !== false) {
     steps.push("rig-check");
     const rigType = o.rigType ?? "biped";
-    if (rigType === "auto") steps.push("rig");
-    else if (rigType === "biped") steps.push(`rig:rig_type=biped,spec=${o.spec ?? "unreal"}`);
-    else steps.push(`rig:rig_type=${rigType}`);
-    if (o.animation) steps.push(`retarget:animation=${presetName(o.animation)}`);
+    // The rig and retarget steps write GLB, the same format the generation
+    // step makes, so no conversion sits between the model and the import.
+    if (rigType === "auto") steps.push("rig:out_format=glb");
+    else if (rigType === "biped") steps.push(`rig:rig_type=biped,spec=${o.spec ?? "unreal"},out_format=glb`);
+    else steps.push(`rig:rig_type=${rigType},out_format=glb`);
+    if (o.animation) steps.push(`retarget:animation=${presetName(o.animation)},out_format=glb`);
   }
-  if ((o.format ?? "fbx") === "fbx") steps.push("convert:fbx");
+  // GLB is the default. The FBX conversion runs last and only when asked for.
+  if (o.format === "fbx") steps.push("convert:fbx");
   return steps.join(",");
 }
 
-/** The full `tripo make` argument list generate runs. */
-export function makeArgs(o: Options, outDir: string): string[] {
-  const inputs = o.prompt ? [o.prompt] : o.task ? [o.task] : imagesOf(o);
+/**
+ * The full `tripo make` argument list generate runs. `views` replaces the
+ * images when a turnaround was prepared, in front, left, back, right order.
+ */
+export function makeArgs(o: Options, outDir: string, views?: string[]): string[] {
+  const inputs = o.prompt ? [o.prompt] : o.task ? [o.task] : views ?? imagesOf(o);
   const args = ["make", ...inputs];
   const chain = chainFor(o);
-  // --for sets generation defaults; it means nothing for a task ref, and with
-  // rig=false and glb its own convert step is not wanted.
-  if (!o.task && (chain || o.rig !== false)) args.push("--for", o.rig !== false ? "anim" : "game-pc");
+  // --for anim sets the animation defaults. The other scenarios raise texture
+  // quality and are never used; a task ref has no generation step to default.
+  if (!o.task && o.rig !== false) args.push("--for", "anim");
   if (chain) args.push("--then", chain);
   args.push("-p", `pbr=${o.pbr !== false}`);
   if (o.model) args.push("--model", o.model);
+  else if (!o.task) args.push("--model", DEFAULT_MODEL);
   for (const p of o.params ?? []) args.push("-p", String(p));
   args.push("-o", outDir);
   if (o.dryRun) args.push("--dry-run");
@@ -166,6 +208,94 @@ function readText(path: string): string {
   }
 }
 
+/** Every http(s) URL in a task's output map. */
+function urlsIn(value: unknown, out: string[] = []): string[] {
+  if (typeof value === "string") {
+    if (/^https?:\/\//.test(value)) out.push(value);
+  } else if (Array.isArray(value)) {
+    for (const v of value) urlsIn(v, out);
+  } else if (value && typeof value === "object") {
+    for (const v of Object.values(value)) urlsIn(v, out);
+  }
+  return out;
+}
+
+/**
+ * When the download links of a task stop working: read from the signed URLs
+ * the API returned (an expiry timestamp, or a signing date plus a lifetime),
+ * else about 8 days from now.
+ */
+export function linkExpiry(output: unknown, now = Date.now()): { expiresAt: string; fromApi: boolean } {
+  const found: number[] = [];
+  for (const raw of urlsIn(output)) {
+    let q: URLSearchParams;
+    try {
+      q = new URL(raw).searchParams;
+    } catch {
+      continue;
+    }
+    const get = (k: string) => [...q.entries()].find(([n]) => n.toLowerCase() === k)?.[1];
+    const abs = get("expires") ?? get("x-expires");
+    if (abs && /^\d+$/.test(abs)) {
+      const n = Number(abs);
+      found.push(n < 1e12 ? n * 1000 : n);
+      continue;
+    }
+    for (const p of ["x-amz", "x-tos"]) {
+      const life = get(`${p}-expires`);
+      const date = get(`${p}-date`);
+      const m = date?.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/);
+      if (life && m && /^\d+$/.test(life)) {
+        found.push(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) + Number(life) * 1000);
+        break;
+      }
+    }
+  }
+  if (found.length) return { expiresAt: new Date(Math.min(...found)).toISOString(), fromApi: true };
+  return { expiresAt: new Date(now + LINK_LIFETIME_MS).toISOString(), fromApi: false };
+}
+
+function planSummary(plan: Record<string, unknown>): PlanSummary {
+  const steps = (plan.steps as Array<{ name: string; payload: Record<string, unknown> }> | undefined) ?? [];
+  const estimate = plan.generation_credits_estimate;
+  return {
+    model: plan.model as string | undefined,
+    steps: steps.map((s) => ({ name: s.name, payload: s.payload })),
+    creditEstimate: typeof estimate === "number" ? estimate : null,
+    notes: [...((plan.cost_notes as string[] | undefined) ?? [])],
+    warnings: [...((plan.warnings as string[] | undefined) ?? [])],
+  };
+}
+
+const ESTIMATE_SCOPE =
+  "The estimate covers the generation step at list price. Rig, retarget, texture and convert steps are billed on top and are not estimated.";
+
+/** The settings a run uses, exactly as sent: the options that shape it plus the CLI's own request bodies. */
+function settingsOf(o: Options, args: string[], plan: PlanSummary | undefined): Record<string, unknown> {
+  return {
+    model: plan?.model ?? o.model ?? (o.task ? "(set by the task being continued)" : DEFAULT_MODEL),
+    modelChoice: o.model ? "explicit" : "default: the cheapest model the CLI can price",
+    format: o.format ?? "glb",
+    rig: o.rig !== false,
+    rigType: o.rig !== false ? (o.rigType ?? "biped") : undefined,
+    spec: o.rig !== false && (o.rigType ?? "biped") === "biped" ? (o.spec ?? "unreal") : undefined,
+    animation: o.animation,
+    pbr: o.pbr !== false,
+    scenario: args.includes("--for") ? args[args.indexOf("--for") + 1] : undefined,
+    chain: args.includes("--then") ? args[args.indexOf("--then") + 1] : undefined,
+    params: o.params,
+    steps: plan?.steps,
+    command: ["tripo", ...args].join(" "),
+  };
+}
+
+/** The asset(import_model) call that imports a file, ready to run. */
+export function importCallFor(params: Record<string, unknown>): string {
+  const order = ["filePath", "kind", "destination", "name"];
+  const keys = [...order.filter((k) => params[k] !== undefined), ...Object.keys(params).filter((k) => !order.includes(k) && params[k] !== undefined)];
+  return `asset(action="import_model", ${keys.map((k) => `${k}=${JSON.stringify(params[k])}`).join(", ")})`;
+}
+
 function waitForExit(child: ChildProcess | undefined, pid: number | undefined, ms: number): Promise<boolean> {
   if (child) {
     if (child.exitCode !== null) return Promise.resolve(true);
@@ -198,35 +328,94 @@ export default class Generate extends UeMcpTask<Options> {
     if (o.resume) return this.resume(o, waitMs);
 
     const images = imagesOf(o);
-    const given = [o.prompt ? 1 : 0, images.length ? 1 : 0, o.task ? 1 : 0].reduce((a, b) => a + b, 0);
-    if (given !== 1) throw new Error("Pass exactly one of prompt, images or task.");
+    const viewsGiven = o.views && Object.keys(o.views).length > 0;
+    const given = [o.prompt ? 1 : 0, images.length ? 1 : 0, viewsGiven ? 1 : 0, o.task ? 1 : 0].reduce((a, b) => a + b, 0);
+    if (given !== 1) throw new Error("Pass exactly one of prompt, images, views or task.");
     if (images.length > 4) throw new Error("images takes one image, or 2 to 4 views of the same object.");
     if (o.task && !chainFor(o)) {
       throw new Error("A task ref needs at least one step: keep rig=true, set format=fbx, retexture=true, or pass then.");
     }
 
     const base = workDir(this.ctx?.project?.projectDir);
-    const hint = o.name ?? o.prompt ?? (images[0] ? basename(images[0], extname(images[0])) : `Tripo_${o.task!.slice(0, 8)}`);
+    const firstImage = images[0] ?? (viewsGiven ? Object.values(o.views!)[0] : undefined);
+    const hint = o.name ?? o.prompt ?? (firstImage ? basename(firstImage, extname(firstImage)) : `Tripo_${o.task!.slice(0, 8)}`);
     const jobDir = freshJobDir(base, sanitizeAssetName(hint));
     const name = basename(jobDir);
-    const args = makeArgs(o, jobDir);
+
+    // Multiview inputs: named by view, prepared into the job folder before upload.
+    const warnings: string[] = [];
+    let viewFiles: string[] | undefined;
+    let prepared: PrepareSummary | undefined;
+    const found = resolveViews(o.views, images);
+    if (found) {
+      const viewsDir = join(jobDir, "views");
+      if (found.remote) {
+        viewFiles = VIEW_KEYS.filter((k) => found.views[k]).map((k) => found.views[k]!);
+        warnings.push("A view is a URL, so the images were not prepared. Download them to run prepare_images first.");
+      } else if (o.prepareImages !== false) {
+        const r = await prepareViews({ views: found.views, outDir: viewsDir });
+        viewFiles = VIEW_KEYS.filter((k) => r.files[k]).map((k) => r.files[k]!);
+        prepared = { outDir: r.outDir, files: r.files, canvas: r.canvas, scale: r.scale, warnings: r.warnings };
+        warnings.push(...r.warnings);
+      } else {
+        // Unprepared: copy under the view's name so the CLI reads the view from
+        // the file name, never from the position.
+        mkdirSync(viewsDir, { recursive: true });
+        viewFiles = [];
+        for (const k of VIEW_KEYS) {
+          const src = found.views[k];
+          if (!src) continue;
+          const dest = join(viewsDir, `${k}${extname(src) || ".png"}`);
+          copyFileSync(src, dest);
+          viewFiles.push(dest);
+        }
+      }
+    }
+    const args = makeArgs(o, jobDir, viewFiles);
+
+    // Free pre-flight: the CLI's own plan, with no upload and no credits.
+    const planRun = await runCli([...args, "--dry-run"], { cwd: base, timeoutMs: 60_000 });
+    const rawPlan = planRun.json as Record<string, unknown> | undefined;
+    const havePlan = !!rawPlan && rawPlan.dry_run === true;
+    const plan = havePlan ? planSummary(rawPlan!) : undefined;
+    const settings = settingsOf(o, args, plan);
+    const estimate = {
+      credits: plan?.creditEstimate ?? null,
+      notes: plan?.notes ?? [],
+      scope: ESTIMATE_SCOPE,
+    };
 
     if (o.dryRun) {
-      const r = await runCli(args, { cwd: base, timeoutMs: 60_000 });
-      const plan = r.json as Record<string, unknown> | undefined;
-      if (!plan || plan.dry_run !== true) {
-        throw new Error(`tripo make --dry-run exited ${r.exitCode} without a plan.\n${tail(r.stderr)}`);
-      }
-      const data = { status: "dry_run", args, plan, import: importOptions(o, name) };
-      if (plan.valid === false) {
-        return { success: false, data, error: new Error(`The plan is not valid: ${(plan.errors as string[] | undefined)?.join("; ")}`) };
+      if (!havePlan) throw new Error(`tripo make --dry-run exited ${planRun.exitCode} without a plan.\n${tail(planRun.stderr)}`);
+      const data = {
+        status: "dry_run",
+        args: [...args, "--dry-run"],
+        plan: rawPlan,
+        settings,
+        creditEstimate: estimate,
+        preparedImages: prepared,
+        warnings,
+        import: importOptions(o, name),
+        message:
+          `Nothing was spent. ${estimate.credits != null ? `Generation is estimated at ${estimate.credits} credits. ` : "The CLI cannot estimate this model. "}` +
+          `${ESTIMATE_SCOPE} Run the same call without dryRun to generate.`,
+      };
+      if (rawPlan!.valid === false) {
+        return { success: false, data, error: new Error(`The plan is not valid: ${(rawPlan!.errors as string[] | undefined)?.join("; ")}`) };
       }
       return { success: true, data };
     }
+    if (havePlan && rawPlan!.valid === false) {
+      throw new Error(`The plan is not valid, so nothing was submitted: ${(rawPlan!.errors as string[] | undefined)?.join("; ")}`);
+    }
+    if (!havePlan) warnings.push("The pre-flight plan was unavailable, so this run has no credit estimate.");
 
     mkdirSync(jobDir, { recursive: true });
     const child = startDetached(args, { cwd: base, stdoutFile: join(jobDir, "make.json"), stderrFile: join(jobDir, "make.log") });
-    const job: Job = { name, args, cwd: base, pid: child.pid, startedAt: new Date().toISOString(), import: importOptions(o, name) };
+    const job: Job = {
+      name, args, cwd: base, pid: child.pid, startedAt: new Date().toISOString(), import: importOptions(o, name),
+      plan, settings, prepared, warnings,
+    };
     writeFileSync(join(jobDir, "job.json"), JSON.stringify(job, null, 2));
     this.logger?.info?.(`tripo make started (pid ${child.pid}) into ${jobDir}`);
 
@@ -257,6 +446,9 @@ export default class Generate extends UeMcpTask<Options> {
         jobDir,
         pid: job.pid,
         taskIds: ids,
+        settings: job.settings,
+        creditEstimate: job.plan ? { credits: job.plan.creditEstimate, notes: job.plan.notes, scope: ESTIMATE_SCOPE } : undefined,
+        preparedImages: job.prepared,
         resume: { action: "generate", resume: jobDir },
         message:
           `tripo make is still running and keeps going on its own. ` +
@@ -295,7 +487,7 @@ export default class Generate extends UeMcpTask<Options> {
       throw new Error(parts.join("\n"));
     }
 
-    const warnings: string[] = [];
+    const warnings: string[] = [...(job.warnings ?? [])];
     let modelFile = result.model_file as string | undefined;
     const params: Record<string, unknown> = { ...job.import };
     for (const k of IMPORT_PASS) if (o[k] !== undefined) params[k] = o[k];
@@ -313,28 +505,93 @@ export default class Generate extends UeMcpTask<Options> {
 
     const breakdown = (result.credits_breakdown as Array<{ task_id: string }> | undefined) ?? [];
     const taskIds = breakdown.length ? breakdown.map((b) => b.task_id) : ids.length ? ids : [result.task_id];
+    // Save the raw generation task's files (the GLB and preview.png) before
+    // anything else, independent of any conversion the chain ran.
+    const raw = await this.saveRaw(String(taskIds[0] ?? result.task_id), taskIds.length > 1 ? join(jobDir, "source") : jobDir, job.cwd, warnings);
+    const previewFile = raw.preview ?? (result.preview ? resolve(job.cwd, String(result.preview)) : undefined);
+    const files = { glb: raw.glb, preview: previewFile, modelFile, jobDir };
+
     const summary = {
       name: job.name,
       jobDir,
       modelFile,
-      preview: result.preview,
+      glb: raw.glb,
+      preview: previewFile,
+      files,
+      downloadLinks: raw.expiry
+        ? {
+            expiresAt: raw.expiry.expiresAt,
+            note: raw.expiry.fromApi
+              ? "The signed download links Tripo returned stop working at expiresAt. The files are already on disk."
+              : "Tripo's download links last about 8 days. The files are already on disk.",
+          }
+        : undefined,
       taskId: result.task_id,
       taskIds,
       credits: result.credits_consumed,
       creditsBreakdown: result.credits_breakdown,
+      settings: job.settings,
+      creditEstimate: job.plan ? { credits: job.plan.creditEstimate, notes: job.plan.notes, scope: ESTIMATE_SCOPE } : undefined,
+      preparedImages: job.prepared,
     };
 
-    const res = await this.call("asset.import_model", params);
-    if (!res.success) {
-      const why = res.error?.message ?? JSON.stringify(res.data ?? {});
-      throw new Error(
-        `asset(import_model) failed for ${modelFile}: ${why}. The file is still on disk; retry with ` +
-          `asset(action="import_model", filePath=${JSON.stringify(modelFile)}, kind="${params.kind}"). ` +
-          `import_model needs ue-mcp 1.4.16-beta.10 or later.`,
-      );
+    // Credits are spent by now, so an import problem never throws: the files
+    // and the exact call that imports them go back to the agent instead.
+    let imported: Record<string, unknown> | undefined;
+    let importError: string | undefined;
+    try {
+      const res = await this.call("asset.import_model", params);
+      if (res.success) imported = (res.data ?? {}) as Record<string, unknown>;
+      else importError = res.error?.message ?? JSON.stringify(res.data ?? {});
+    } catch (e) {
+      importError = e instanceof Error ? e.message : String(e);
     }
-    const imported = (res.data ?? {}) as Record<string, unknown>;
+
+    if (!imported) {
+      const importCall = importCallFor(params);
+      return {
+        success: true,
+        data: {
+          status: "generated",
+          ...summary,
+          importCall,
+          importParams: params,
+          importError,
+          warnings,
+          message:
+            `Generated and saved to ${jobDir}; ${summary.credits ?? "?"} credits were spent. The automatic import did not run (${importError}). ` +
+            `Import it next with ${importCall}. asset(import_model) needs ue-mcp 1.4.16-beta.10 or later.`,
+        },
+      };
+    }
     if (Array.isArray(imported.warnings)) warnings.push(...imported.warnings.map(String));
     return { success: true, data: { status: "imported", ...summary, import: imported, warnings } };
+  }
+
+  /** `tripo task get <id> --download` into dir. Never throws: the run already succeeded. */
+  private async saveRaw(
+    taskId: string,
+    dir: string,
+    cwd: string,
+    warnings: string[],
+  ): Promise<{ glb?: string; preview?: string; expiry?: { expiresAt: string; fromApi: boolean } }> {
+    try {
+      const r = await runCli(withAddedFlags(["task", "get", taskId, "--download", "-o", dir]), { cwd, timeoutMs: 120_000 });
+      const detail = r.json as { files?: string[]; output?: unknown; error?: string } | undefined;
+      if (r.exitCode !== 0 || !detail || detail.error) {
+        warnings.push(`Saving task ${taskId}'s files failed: ${detail?.error ?? (tail(r.stderr) || `exit ${r.exitCode}`)}. ` +
+          `tripo(action="cli", args=["task","get","${taskId}","--download","-o",${JSON.stringify(dir)}]) retries it.`);
+        return {};
+      }
+      const files = (detail.files ?? []).map((f) => resolve(cwd, f));
+      return {
+        glb: files.find((f) => extname(f).toLowerCase() === ".glb"),
+        preview: files.find((f) => basename(f).toLowerCase() === "preview.png"),
+        expiry: linkExpiry(detail.output),
+      };
+    } catch (e) {
+      warnings.push(`Saving task ${taskId}'s files failed: ${e instanceof Error ? e.message : String(e)}`);
+      return {};
+    }
   }
 }

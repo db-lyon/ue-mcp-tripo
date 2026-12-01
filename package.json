@@ -1,6 +1,6 @@
 {
   "name": "ue-mcp-tripo",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Tripo plugin for ue-mcp. Runs Tripo's own CLI to turn a prompt or image into a rigged, textured Unreal Engine 5 character imported through ue-mcp core, and exposes every other CLI command through a passthrough.",
   "type": "module",
   "main": "dist/index.js",
@@ -51,6 +51,7 @@
     "node": ">=20"
   },
   "dependencies": {
+    "sharp": "^0.35.5",
     "tripo-cli": "0.11.2"
   }
 }

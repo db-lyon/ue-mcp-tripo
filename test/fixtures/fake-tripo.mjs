@@ -111,17 +111,44 @@ if (command === "task" && mode === "fail") {
   process.exit(8);
 }
 
+// task get --download writes the raw GLB, preview.png and task.json, like downloadArtifacts.
+if (command === "task" && argv[1] === "get") {
+  const id = argv[2];
+  const detail = {
+    task_id: id,
+    type: "text_to_model",
+    status: "success",
+    output: {
+      model: `https://cdn.example/${id}/model.glb?Expires=${process.env.FAKE_TRIPO_EXPIRES ?? "1900000000"}&Signature=x`,
+      rendered_image: `https://cdn.example/${id}/preview.webp?Expires=1900000000`,
+    },
+  };
+  if (argv.includes("--download")) {
+    const out = resolve(opt("-o") ?? "tripo-out");
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, "model.glb"), "glb");
+    writeFileSync(join(out, "preview.png"), "png");
+    writeFileSync(join(out, "task.json"), "{}");
+    emit({ ...detail, output_dir: out, files: [join(out, "model.glb"), join(out, "preview.png"), join(out, "task.json")] });
+  } else {
+    emit(detail);
+  }
+  process.exit(0);
+}
+
 if (command === "make") {
   if (argv.includes("--dry-run")) {
-    const valid = mode !== "fail";
+    const valid = mode !== "invalid-plan";
     emit({
       dry_run: true,
       valid,
       input: argv[1],
-      steps: [{ name: "text-to-model", payload: { prompt: argv[1], pbr: true } }],
+      model: opt("--model") ?? "P2-20260801",
+      steps: [{ name: "text-to-model", payload: { prompt: argv[1], pbr: true, model: opt("--model") ?? "P2-20260801" } }],
       warnings: [],
       errors: valid ? [] : ["face_limit out of range"],
       generation_credits_estimate: valid ? 110 : null,
+      cost_notes: valid ? ["estimated generation cost: 110 credits (official list price; chain steps not estimated)"] : [],
     });
     process.exit(valid ? 0 : 2);
   }
@@ -137,7 +164,9 @@ if (command === "make") {
     process.exit(6);
   }
 
-  process.stderr.write("task created rig-2 (@knight-rig)\ntask created convert-3 (@knight-convert)\n");
+  // The convert step exists only when the chain asks for it.
+  const convert = (opt("--then") ?? "").includes("convert:fbx");
+  process.stderr.write("task created rig-2 (@knight-rig)\n" + (convert ? "task created convert-3 (@knight-convert)\n" : ""));
   const out = resolve(opt("-o") ?? "tripo-out");
   mkdirSync(out, { recursive: true });
   if (mode === "stopped-early") {
@@ -153,21 +182,23 @@ if (command === "make") {
     });
     process.exit(0);
   }
-  writeFileSync(join(out, "model.fbx"), "fbx");
+  const ext = convert ? "fbx" : "glb";
+  writeFileSync(join(out, `model.${ext}`), ext);
+  writeFileSync(join(out, "preview.png"), "png");
   emit({
-    task_id: "convert-3",
-    type: "convert_model",
+    task_id: convert ? "convert-3" : "rig-2",
+    type: convert ? "convert_model" : "animate_rig",
     status: "success",
-    credits_consumed: 145,
+    credits_consumed: convert ? 145 : 140,
     credits_breakdown: [
       { task_id: "gen-1", type: "text_to_model", credits_consumed: 110 },
       { task_id: "rig-2", type: "animate_rig", credits_consumed: 30 },
-      { task_id: "convert-3", type: "convert_model", credits_consumed: 5 },
+      ...(convert ? [{ task_id: "convert-3", type: "convert_model", credits_consumed: 5 }] : []),
     ],
     output_dir: out,
-    files: ["model.fbx", "preview.png", "task.json"],
+    files: [`model.${ext}`, "preview.png", "task.json"],
     // Relative, as the real CLI may print it: generate resolves it against its cwd.
-    model_file: join(out, "model.fbx").slice(process.cwd().length + 1),
+    model_file: join(out, `model.${ext}`).slice(process.cwd().length + 1),
     preview: join(out, "preview.png"),
   });
   process.exit(0);
