@@ -6,7 +6,7 @@ The plugin pins an exact tripo-cli version as a dependency and runs it from its 
 
 ## Requirements
 
-- ue-mcp 1.4.16-beta.11 or later
+- ue-mcp 1.4.16-beta.13 or later
 - A Tripo account with credits
 
 ## Install
@@ -97,6 +97,19 @@ Fields: `model`, `rig`, `rigType`, `spec`, `animation`, `pbr`, `format`, `segmen
 ### Separating garments
 
 `segmentHint="poncho, body"` (also a loadout field) separates parts that generation fused. make's `--then` chain has no smartsegment step, so after generating, the plugin runs `tripo mesh smartsegment` on the raw GLB with the hint, then rigs the segmented model with the usual chain. Plain `mesh segment` fused a poncho that smartsegment separated. It costs 55 credits at list price on top of the estimate (the dry run says so), is off by default, and cannot be combined with `task` or `then`. The result's `segmentation` block has the hint, task id and credits. Tripo rescales a file it re-imports for rigging; the result warns with the factor when it is not 1. If a stage fails, the call still succeeds with the model it has and a warning.
+
+### Garments as cloth
+
+Generated garments are often double-walled, and two walls simulate as two sheets that balloon and clip. The plugin's agent guidance walks through simulating a single-layer sheet in the garment's place with core ue-mcp actions:
+
+1. Generate with `segmentHint` so the garment is its own section.
+2. Check its skin weight shares with `asset(read_skeletal_mesh_weight_report)` and move weight off the arms with `asset(restrict_skeletal_mesh_influences)`.
+3. Check penetration with `asset(measure_section_penetration)` and push the garment out with `asset(offset_section_outward)`.
+4. Check the collision bodies with `animation(check_physics_asset_fit)`.
+5. Measure the double walls with `asset(measure_section_layers)`.
+6. Build the sheet with `asset(build_garment_proxy_section)`. A sheet below its quality thresholds is refused without writing anything, and the result carries the report saying which check failed.
+7. Create clothing from the sheet with `asset(create_clothing_from_section)` and `removeFromMesh=true`.
+8. Bind that clothing to the render garment's section with `asset(bind_cloth_to_section)`, so the sheet drives the thick garment.
 
 ### Turnaround images
 

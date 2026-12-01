@@ -40,7 +40,7 @@ interface LoginPolled {
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 
-const app = new App({ name: "Tripo settings", version: "0.2.4" }, {});
+const app = new App({ name: "Tripo settings", version: "0.2.5" }, {});
 
 /** Run one of the plugin's app-only actions and return its data, or throw its error. */
 async function call<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {

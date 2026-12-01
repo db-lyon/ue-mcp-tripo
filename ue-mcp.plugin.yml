@@ -2,7 +2,8 @@ actionPrefix: tripo
 displayName: Tripo Connector
 # Plugin views, row buttons, app-only actions and the secret store ship in
 # 1.4.16-beta.11 (asset(import_model), which generate imports through, in beta.10).
-minServerVersion: 1.4.16-beta.12
+# The garment cloth route in the guidance uses actions added in 1.4.16-beta.13.
+minServerVersion: 1.4.16-beta.13
 
 # Loadouts: named bundles of generate settings, read by the plugin as
 # this.config.loadouts. A project adds or overrides them under
