@@ -40,11 +40,12 @@ interface LoginPolled {
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 
-const app = new App({ name: "Tripo settings", version: "0.2.1" }, {});
+const app = new App({ name: "Tripo settings", version: "0.2.2" }, {});
 
 /** Run one of the plugin's app-only actions and return its data, or throw its error. */
 async function call<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
-  const result = await app.callServerTool({ name, arguments: args });
+  // Studio routes a view call by the plugin prefix, so name it tripo_<action>.
+  const result = await app.callServerTool({ name: `tripo_${name}`, arguments: args });
   const text = (result.content ?? []).find((c): c is { type: "text"; text: string } => c.type === "text")?.text ?? "";
   if (result.isError) throw new Error(text.replace(/^Error \[[A-Z_]+\]:\s*/, "") || "The call failed.");
   try {
