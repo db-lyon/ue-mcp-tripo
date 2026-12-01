@@ -21,6 +21,7 @@ import {
   withAddedFlags,
   workDir,
 } from "../shared/cli.js";
+import { configOf, loadoutsFrom, resolveOptions, type Sources } from "../shared/loadouts.js";
 import { prepareViews, resolveViews, VIEW_KEYS, type PrepareResult } from "../shared/images.js";
 
 /**
@@ -83,6 +84,10 @@ interface Options {
   rotation?: Vec3 | { pitch: number; yaw: number; roll: number };
   onConflict?: string;
   save?: boolean;
+  loadout?: string;
+  segmentHint?: string;
+  faceLimit?: number;
+  textureQuality?: string;
 }
 
 /** What job.json records, so resume needs nothing but the job folder. */
@@ -96,6 +101,8 @@ interface Job {
   /** What the pre-flight dry run said this job costs and sends. */
   plan?: PlanSummary;
   warnings?: string[];
+  /** Garment separation: smartsegment on the generated GLB, then the rig chain on the result. */
+  segment?: { hint: string; chain: string; rig: boolean };
   settings?: Record<string, unknown>;
   prepared?: PrepareSummary;
 }
@@ -137,25 +144,41 @@ function imagesOf(o: Options): string[] {
   return (Array.isArray(o.images) ? o.images : [o.images]).filter((s) => s !== "");
 }
 
-/** The --then chain for these options, or "" when make needs none. */
+/** PBR is off unless asked for, as in Tripo's own guidance. */
+const pbrOn = (o: Options) => o.pbr === true;
+
+function rigSteps(o: Options): string[] {
+  if (o.rig === false) return [];
+  const steps = ["rig-check"];
+  const rigType = o.rigType ?? "biped";
+  // The rig and retarget steps write GLB, the same format the generation
+  // step makes, so no conversion sits between the model and the import.
+  if (rigType === "auto") steps.push("rig:out_format=glb");
+  else if (rigType === "biped") steps.push(`rig:rig_type=biped,spec=${o.spec ?? "unreal"},out_format=glb`);
+  else steps.push(`rig:rig_type=${rigType},out_format=glb`);
+  if (o.animation) steps.push(`retarget:animation=${presetName(o.animation)},out_format=glb`);
+  return steps;
+}
+
+// GLB is the default. The FBX conversion runs last and only when asked for.
+const convertSteps = (o: Options): string[] => (o.format === "fbx" ? ["convert:fbx"] : []);
+
+/**
+ * The --then chain for these options, or "" when make needs none. With
+ * segmentHint the rig and convert steps wait for the segmentation: they run in
+ * a second make on the segmented model (see afterSegmentChain).
+ */
 export function chainFor(o: Options): string {
   if (o.then != null) return o.then;
   const steps: string[] = [];
-  const pbr = o.pbr !== false;
-  if (o.retexture) steps.push(pbr ? "texture:pbr=true" : "texture");
-  if (o.rig !== false) {
-    steps.push("rig-check");
-    const rigType = o.rigType ?? "biped";
-    // The rig and retarget steps write GLB, the same format the generation
-    // step makes, so no conversion sits between the model and the import.
-    if (rigType === "auto") steps.push("rig:out_format=glb");
-    else if (rigType === "biped") steps.push(`rig:rig_type=biped,spec=${o.spec ?? "unreal"},out_format=glb`);
-    else steps.push(`rig:rig_type=${rigType},out_format=glb`);
-    if (o.animation) steps.push(`retarget:animation=${presetName(o.animation)},out_format=glb`);
-  }
-  // GLB is the default. The FBX conversion runs last and only when asked for.
-  if (o.format === "fbx") steps.push("convert:fbx");
+  if (o.retexture) steps.push(pbrOn(o) ? "texture:pbr=true" : "texture");
+  if (!o.segmentHint) steps.push(...rigSteps(o), ...convertSteps(o));
   return steps.join(",");
+}
+
+/** The chain that runs on the segmented model: rig, retarget, then the FBX convert. */
+export function afterSegmentChain(o: Options): string {
+  return [...rigSteps(o), ...convertSteps(o)].join(",");
 }
 
 /**
@@ -168,9 +191,9 @@ export function makeArgs(o: Options, outDir: string, views?: string[]): string[]
   const chain = chainFor(o);
   // --for anim sets the animation defaults. The other scenarios raise texture
   // quality and are never used; a task ref has no generation step to default.
-  if (!o.task && o.rig !== false) args.push("--for", "anim");
+  if (!o.task && o.rig !== false && !o.segmentHint) args.push("--for", "anim");
   if (chain) args.push("--then", chain);
-  args.push("-p", `pbr=${o.pbr !== false}`);
+  args.push("-p", `pbr=${pbrOn(o)}`);
   if (o.model) args.push("--model", o.model);
   else if (!o.task) args.push("--model", DEFAULT_MODEL);
   for (const p of o.params ?? []) args.push("-p", String(p));
@@ -267,12 +290,25 @@ function planSummary(plan: Record<string, unknown>): PlanSummary {
   };
 }
 
+const SEGMENT_TIMEOUT_MS = 15 * 60_000;
+const RIG_TIMEOUT_MS = 20 * 60_000;
+
+const SEGMENT_COST_NOTE =
+  "segmentHint adds a mesh smartsegment task on the generated GLB: 55 credits at list price, not in the estimate above, plus the rig steps.";
+
 const ESTIMATE_SCOPE =
   "The estimate covers the generation step at list price. Rig, retarget, texture and convert steps are billed on top and are not estimated.";
 
 /** The settings a run uses, exactly as sent: the options that shape it plus the CLI's own request bodies. */
-function settingsOf(o: Options, args: string[], plan: PlanSummary | undefined): Record<string, unknown> {
+function settingsOf(
+  o: Options,
+  args: string[],
+  plan: PlanSummary | undefined,
+  from?: { loadout?: string; sources: Sources },
+): Record<string, unknown> {
   return {
+    loadout: from?.loadout,
+    sources: from?.sources,
     model: plan?.model ?? o.model ?? (o.task ? "(set by the task being continued)" : DEFAULT_MODEL),
     modelChoice: o.model ? "explicit" : "default: the cheapest model the CLI can price",
     format: o.format ?? "glb",
@@ -280,7 +316,8 @@ function settingsOf(o: Options, args: string[], plan: PlanSummary | undefined): 
     rigType: o.rig !== false ? (o.rigType ?? "biped") : undefined,
     spec: o.rig !== false && (o.rigType ?? "biped") === "biped" ? (o.spec ?? "unreal") : undefined,
     animation: o.animation,
-    pbr: o.pbr !== false,
+    pbr: pbrOn(o),
+    segmentHint: o.segmentHint,
     scenario: args.includes("--for") ? args[args.indexOf("--for") + 1] : undefined,
     chain: args.includes("--then") ? args[args.indexOf("--then") + 1] : undefined,
     params: o.params,
@@ -322,7 +359,9 @@ export default class Generate extends UeMcpTask<Options> {
   get taskName(): string { return "tripo.generate"; }
 
   async execute(): Promise<TaskResult> {
-    const o = this.options;
+    // A loadout supplies defaults; the call's own options win over it.
+    const resolved = resolveOptions(this.options as Record<string, unknown>, loadoutsFrom(configOf(this)));
+    const o = resolved.options as Options;
     const waitMs = o.wait === false ? 0 : (o.waitSec ?? DEFAULT_WAIT_SEC) * 1000;
 
     if (o.resume) return this.resume(o, waitMs);
@@ -332,6 +371,9 @@ export default class Generate extends UeMcpTask<Options> {
     const given = [o.prompt ? 1 : 0, images.length ? 1 : 0, viewsGiven ? 1 : 0, o.task ? 1 : 0].reduce((a, b) => a + b, 0);
     if (given !== 1) throw new Error("Pass exactly one of prompt, images, views or task.");
     if (images.length > 4) throw new Error("images takes one image, or 2 to 4 views of the same object.");
+    if (o.segmentHint && (o.task || o.then != null)) {
+      throw new Error("segmentHint segments the model this call generates, so it cannot be combined with task or then.");
+    }
     if (o.task && !chainFor(o)) {
       throw new Error("A task ref needs at least one step: keep rig=true, set format=fbx, retexture=true, or pass then.");
     }
@@ -378,7 +420,10 @@ export default class Generate extends UeMcpTask<Options> {
     const rawPlan = planRun.json as Record<string, unknown> | undefined;
     const havePlan = !!rawPlan && rawPlan.dry_run === true;
     const plan = havePlan ? planSummary(rawPlan!) : undefined;
-    const settings = settingsOf(o, args, plan);
+    if (plan && o.segmentHint) plan.notes.push(SEGMENT_COST_NOTE);
+    warnings.push(...resolved.warnings);
+    const settings = settingsOf(o, args, plan, { loadout: resolved.loadout, sources: resolved.sources });
+    if (resolved.guidance) settings.loadoutGuidance = resolved.guidance;
     const estimate = {
       credits: plan?.creditEstimate ?? null,
       notes: plan?.notes ?? [],
@@ -415,6 +460,7 @@ export default class Generate extends UeMcpTask<Options> {
     const job: Job = {
       name, args, cwd: base, pid: child.pid, startedAt: new Date().toISOString(), import: importOptions(o, name),
       plan, settings, prepared, warnings,
+      segment: o.segmentHint ? { hint: o.segmentHint, chain: afterSegmentChain(o), rig: o.rig !== false } : undefined,
     };
     writeFileSync(join(jobDir, "job.json"), JSON.stringify(job, null, 2));
     this.logger?.info?.(`tripo make started (pid ${child.pid}) into ${jobDir}`);
@@ -509,6 +555,23 @@ export default class Generate extends UeMcpTask<Options> {
     // anything else, independent of any conversion the chain ran.
     const raw = await this.saveRaw(String(taskIds[0] ?? result.task_id), taskIds.length > 1 ? join(jobDir, "source") : jobDir, job.cwd, warnings);
     const previewFile = raw.preview ?? (result.preview ? resolve(job.cwd, String(result.preview)) : undefined);
+    let credits = result.credits_consumed as number | undefined;
+    let creditsBreakdown = result.credits_breakdown as unknown;
+    let segmentation: Record<string, unknown> | undefined;
+    if (job.segment) {
+      const glb = raw.glb ?? (extname(modelFile).toLowerCase() === ".glb" ? modelFile : undefined);
+      const seg = await this.segmentStage(job.segment, glb, jobDir, job.cwd, warnings);
+      segmentation = seg.segmentation;
+      if (seg.modelFile) {
+        modelFile = seg.modelFile;
+        params.filePath = modelFile;
+        if (!seg.rigged && job.segment.rig) params.kind = "static";
+      }
+      if (seg.credits) {
+        credits = (credits ?? 0) + seg.credits;
+        creditsBreakdown = [...((creditsBreakdown as unknown[] | undefined) ?? []), ...seg.breakdown];
+      }
+    }
     const files = { glb: raw.glb, preview: previewFile, modelFile, jobDir };
 
     const summary = {
@@ -528,8 +591,9 @@ export default class Generate extends UeMcpTask<Options> {
         : undefined,
       taskId: result.task_id,
       taskIds,
-      credits: result.credits_consumed,
-      creditsBreakdown: result.credits_breakdown,
+      credits,
+      creditsBreakdown,
+      segmentation,
       settings: job.settings,
       creditEstimate: job.plan ? { credits: job.plan.creditEstimate, notes: job.plan.notes, scope: ESTIMATE_SCOPE } : undefined,
       preparedImages: job.prepared,
@@ -566,6 +630,79 @@ export default class Generate extends UeMcpTask<Options> {
     }
     if (Array.isArray(imported.warnings)) warnings.push(...imported.warnings.map(String));
     return { success: true, data: { status: "imported", ...summary, import: imported, warnings } };
+  }
+
+  /**
+   * Garment separation. make's --then chain has no smartsegment step, so it runs
+   * as its own CLI calls: `mesh smartsegment` on the generated GLB, then a make
+   * of the segmented file with the rig chain. Credits are already spent by now,
+   * so a failure here returns what exists instead of throwing.
+   */
+  private async segmentStage(
+    seg: NonNullable<Job["segment"]>,
+    glb: string | undefined,
+    jobDir: string,
+    cwd: string,
+    warnings: string[],
+  ): Promise<{ segmentation: Record<string, unknown>; modelFile?: string; rigged: boolean; credits: number; breakdown: unknown[] }> {
+    const none = { rigged: false, credits: 0, breakdown: [] as unknown[] };
+    if (!glb) {
+      warnings.push("segmentHint did not run: the generation produced no GLB to segment.");
+      return { ...none, segmentation: { status: "skipped", hint: seg.hint } };
+    }
+    const segDir = join(jobDir, "segment");
+    const r = await runCli(
+      withAddedFlags(["mesh", "smartsegment", glb, "--seg-type", "model", "--hint", seg.hint, "-o", segDir]),
+      { cwd, timeoutMs: SEGMENT_TIMEOUT_MS },
+    ).catch((e: Error) => ({ exitCode: -1, stdout: "", stderr: e.message, json: undefined, timedOut: false }));
+    const sj = r.json as Record<string, any> | undefined;
+    if (r.exitCode !== 0 || !sj || sj.error) {
+      const why = sj?.error ?? (tail(r.stderr) || `exit ${r.exitCode}`);
+      warnings.push(`mesh smartsegment failed (${why}). The unsegmented model is imported and the rig steps did not run; ` +
+        `tripo(action="cli", args=["mesh","smartsegment","${glb}","--seg-type","model","--hint",${JSON.stringify(seg.hint)}]) retries it.`);
+      return { ...none, segmentation: { status: "failed", hint: seg.hint, error: String(why) }, modelFile: glb };
+    }
+    const outDir = resolve(cwd, String(sj.output_dir ?? segDir));
+    const segFiles = ((sj.files as string[] | undefined) ?? []).map((f) => resolve(outDir, f));
+    const segGlb = segFiles.find((f) => extname(f).toLowerCase() === ".glb") ??
+      (sj.model_file ? resolve(cwd, String(sj.model_file)) : undefined);
+    const segCredits = Number(sj.credits_consumed ?? 0);
+    const breakdown: unknown[] = [{ task_id: sj.task_id, type: sj.type ?? "smartsegment_model", credits_consumed: segCredits }];
+    const segmentation: Record<string, unknown> = {
+      status: "segmented", hint: seg.hint, taskId: sj.task_id, credits: segCredits, file: segGlb, prompt: sj.prompt,
+    };
+    if (!segGlb) {
+      warnings.push("mesh smartsegment succeeded but returned no GLB, so the unsegmented model is imported and the rig steps did not run.");
+      return { rigged: false, credits: segCredits, breakdown, segmentation, modelFile: glb };
+    }
+    if (!seg.chain) return { rigged: false, credits: segCredits, breakdown, segmentation, modelFile: segGlb };
+
+    const rigDir = join(jobDir, "rigged");
+    const m = await runCli(withAddedFlags(["make", segGlb, "--then", seg.chain, "-o", rigDir]), { cwd, timeoutMs: RIG_TIMEOUT_MS })
+      .catch((e: Error) => ({ exitCode: -1, stdout: "", stderr: e.message, json: undefined, timedOut: false }));
+    const mj = m.json as Record<string, any> | undefined;
+    if (m.exitCode !== 0 || !mj || mj.error || !mj.model_file) {
+      const why = mj?.error ?? (tail(m.stderr) || `exit ${m.exitCode}`);
+      warnings.push(`Rigging the segmented model failed (${why}). The segmented GLB is imported as a static mesh; ` +
+        `tripo(action="cli", args=["make","${segGlb}","--then","${seg.chain}"]) retries the rig.`);
+      segmentation.rigError = String(why);
+      return { rigged: false, credits: segCredits + Number(mj?.credits_consumed ?? 0), breakdown, segmentation, modelFile: segGlb };
+    }
+    const rigCredits = Number(mj.credits_consumed ?? 0);
+    breakdown.push(...((mj.credits_breakdown as unknown[] | undefined) ?? [{ task_id: mj.task_id, type: mj.type, credits_consumed: rigCredits }]));
+    if (typeof mj.normalize_scale === "number") {
+      segmentation.normalizeScale = mj.normalize_scale;
+      if (mj.normalize_scale !== 1) {
+        warnings.push(`Tripo re-imported the segmented file for rigging and rescaled it by ${mj.normalize_scale} (final size = original size x ${mj.normalize_scale}). Check the scale after import.`);
+      }
+    }
+    return {
+      rigged: seg.rig,
+      credits: segCredits + rigCredits,
+      breakdown,
+      segmentation: { ...segmentation, rigCredits },
+      modelFile: resolve(cwd, String(mj.model_file)),
+    };
   }
 
   /** `tripo task get <id> --download` into dir. Never throws: the run already succeeded. */

@@ -2,7 +2,70 @@ actionPrefix: tripo
 displayName: Tripo Connector
 # Plugin views, row buttons, app-only actions and the secret store ship in
 # 1.4.16-beta.11 (asset(import_model), which generate imports through, in beta.10).
-minServerVersion: 1.4.16-beta.11
+minServerVersion: 1.4.16-beta.12
+
+# Loadouts: named bundles of generate settings, read by the plugin as
+# this.config.loadouts. A project adds or overrides them under
+# ue-mcp.pluginConfig.tripo.loadouts in the project's config: an override replaces
+# only the fields it names, a new name adds a loadout, and null removes one.
+# Every built-in uses model H3.1, the cheapest the CLI can price, and standard
+# texture quality; a premium option is never part of a built-in.
+config:
+  loadouts:
+    humanoid:
+      description: A rigged biped for Unreal, imported as a skeletal mesh
+      guidance: >-
+        Prompt or draw a T-pose with the limbs apart from the torso; use an
+        A-pose for cloth. For a turnaround, pass views.
+      rig: true
+      rigType: biped
+      spec: unreal
+      format: glb
+      faceLimit: 8000
+      textureQuality: standard
+      pbr: false
+      params:
+        - smart_low_poly=true
+        - delight=true
+        - texture_alignment=original_image
+        - orientation=align_image
+      kind: skeletal
+      createPhysicsAsset: true
+    creature:
+      description: A rigged quadruped, imported as a skeletal mesh
+      rig: true
+      rigType: quadruped
+      format: glb
+      faceLimit: 20000
+      textureQuality: standard
+      pbr: false
+      kind: skeletal
+      createPhysicsAsset: true
+    prop:
+      description: A low-poly static mesh with no rig
+      rig: false
+      format: glb
+      faceLimit: 5000
+      textureQuality: standard
+      pbr: false
+      kind: static
+    hero-prop:
+      description: A higher-detail static mesh with no rig
+      rig: false
+      format: glb
+      faceLimit: 30000
+      textureQuality: standard
+      pbr: true
+      kind: static
+    environment:
+      description: A static mesh with Nanite on, for large or dense pieces
+      rig: false
+      format: glb
+      faceLimit: 50000
+      textureQuality: standard
+      pbr: true
+      kind: static
+      nanite: true
 
 # Tripo owns a domain (AI 3D generation, rigging and animation) that fits no
 # built-in category, so the plugin provides its own `tripo` tool. Every Tripo
@@ -57,11 +120,15 @@ provides:
         visibility: [model]   # the agent's; the settings view never spends credits
         description: >-
           Spends Tripo credits. Call it with dryRun=true first: that returns
-          the exact settings and the credit estimate for nothing, and the same
-          call without dryRun then generates. Prompt, image(s), turnaround views
+          the exact settings, where each came from, and the credit estimate for
+          nothing, and the same call without dryRun then generates. loadout
+          picks a named bundle of settings (humanoid, creature, prop,
+          hero-prop, environment, or a project's own; list them with the
+          loadouts action) and options in the call override it. Prompt, image(s), turnaround views
           or task ref to an imported Unreal asset. Runs one `tripo make` with
-          the cheapest priced model (H3.1) unless model is passed, GLB output,
-          and PBR, plus --for anim (rig=true, default) and a --then chain of
+          the cheapest priced model (H3.1) unless model is passed (not P2, even
+          though Tripo's own guide defaults to it), GLB output, and no PBR
+          unless pbr=true, plus --for anim (rig=true, default) and a --then chain of
           rig-check, rig (biped with spec=unreal) and an optional retarget
           preset; convert:fbx runs last only for format=fbx. Output goes to
           <project>/Saved/Tripo/<name>, with the raw GLB and preview.png saved
@@ -78,13 +145,17 @@ provides:
           images:             { type: array, description: "Absolute image path(s) or URLs: one image, or 2 to 4 views named front, left, back, right in the file name" }
           views:              { type: object, description: "Turnaround as a map of view to image path, e.g. {front: ..., left: ..., back: ...}. Front plus at least one other. Prepared before upload." }
           prepareImages:      { type: boolean, description: "Prepare multiview images before upload (default true); false sends the originals" }
+          loadout:            { type: string, description: "A named bundle of settings (see the loadouts action): humanoid, creature, prop, hero-prop, environment, or one the project defines. Options in this call override it field by field" }
+          faceLimit:          { type: number, description: "Face limit, passed as -p face_limit (overrides the loadout)" }
+          textureQuality:     { type: string, description: "standard | detailed, passed as -p texture_quality. detailed costs more; use it only when asked" }
           task:               { type: string, description: "An existing Tripo task id (or @last / @name) to continue from" }
           rig:                { type: boolean, description: "Rig and import as a skeletal mesh (default true)" }
           rigType:            { type: string, description: "biped (default) | quadruped | hexapod | octopod | avian | serpentine | aquatic | others | auto (rig-check decides)" }
           spec:               { type: string, description: "Biped bone naming (default unreal): unreal | tripo | mixamo | actorcore | unity | vrm" }
           animation:          { type: string, description: "One preset animation, e.g. walk or preset:quadruped:walk" }
           retexture:          { type: boolean, description: "Add a texture step first (for an untextured task ref)" }
-          pbr:                { type: boolean, description: "PBR textures (default true)" }
+          pbr:                { type: boolean, description: "PBR textures (default false, as in Tripo's guidance)" }
+          segmentHint:        { type: string, description: "Separate garments or parts: after generating, runs mesh smartsegment on the GLB with this hint (e.g. \"poncho, body\"), then rigs the segmented model. Adds 55 credits at list price; off by default. Not with task or then" }
           format:             { type: string, description: "glb (default) | fbx (adds convert:fbx as the last step)" }
           model:              { type: string, description: "Generation model, passed as --model. Default H3.1, the cheapest the CLI can price; P2 and P1 only when asked" }
           params:             { type: array, description: "Extra make -p key=value pairs, e.g. [\"face_limit=20000\"]. Premium options such as texture_quality=detailed go here, only when asked" }
@@ -106,6 +177,19 @@ provides:
           rotation:           { type: object }
           onConflict:         { type: string }
           save:               { type: boolean }
+
+      loadouts:
+        task: tripo.loadouts
+        effect: read
+        visibility: [model]
+        description: >-
+          Free. Lists the built-in and project loadouts with their resolved
+          settings, where each setting comes from, and the guidance each
+          carries. Pick one with generate(loadout="<name>"). A project defines
+          its own, or changes a built-in, under
+          ue-mcp.pluginConfig.tripo.loadouts in the project's config.
+        schema:
+          name: { type: string, description: "Show one loadout" }
 
       prepare_images:
         task: tripo.prepare_images
@@ -197,6 +281,9 @@ tasks:
   tripo.generate:
     class_path: tasks/Generate
     description: "Prompt, image or task to an asset imported through core"
+  tripo.loadouts:
+    class_path: tasks/Loadouts
+    description: "List the loadouts and their resolved settings"
   tripo.prepare_images:
     class_path: tasks/PrepareImages
     description: "Prepare turnaround views for multiview generation"
