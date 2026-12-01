@@ -14,7 +14,7 @@ import LoginPoll from "../src/tasks/LoginPoll.js";
 import AuthStatus from "../src/tasks/AuthStatus.js";
 import SetKey from "../src/tasks/SetKey.js";
 import ClearKey from "../src/tasks/ClearKey.js";
-import Generate, { chainFor, linkExpiry, makeArgs } from "../src/tasks/Generate.js";
+import Generate, { afterSegmentChain, chainFor, linkExpiry, makeArgs } from "../src/tasks/Generate.js";
 import PrepareImages from "../src/tasks/PrepareImages.js";
 import { drawFigure } from "./helpers/figures.js";
 
@@ -133,12 +133,12 @@ describe("cli passthrough", () => {
 });
 
 describe("generate args", () => {
-  it("defaults to a rigged Unreal biped as GLB with PBR and the cheapest priced model", () => {
+  it("defaults to a rigged Unreal biped as GLB without PBR and the cheapest priced model", () => {
     expect(makeArgs({ prompt: "a knight", animation: "walk" }, "/out")).toEqual([
       "make", "a knight",
       "--for", "anim",
       "--then", "rig-check,rig:rig_type=biped,spec=unreal,out_format=glb,retarget:animation=preset:walk,out_format=glb",
-      "-p", "pbr=true",
+      "-p", "pbr=false",
       "--model", "H3.1",
       "-o", "/out",
       "--json", "--yes", "--no-open",
@@ -162,8 +162,9 @@ describe("generate args", () => {
 
   it("sends only the model and PBR for rig=false format=glb, and a premium model only when asked", () => {
     expect(makeArgs({ prompt: "a crate", rig: false }, "/out")).toEqual([
-      "make", "a crate", "-p", "pbr=true", "--model", "H3.1", "-o", "/out", "--json", "--yes", "--no-open",
+      "make", "a crate", "-p", "pbr=false", "--model", "H3.1", "-o", "/out", "--json", "--yes", "--no-open",
     ]);
+    expect(makeArgs({ prompt: "a crate", rig: false, pbr: true }, "/out")).toContain("pbr=true");
     expect(makeArgs({ prompt: "a crate", rig: false, model: "P2" }, "/out")).toContain("P2");
     expect(makeArgs({ prompt: "a crate", rig: false, model: "P2" }, "/out")).not.toContain("H3.1");
   });
@@ -175,8 +176,9 @@ describe("generate args", () => {
     );
   });
 
-  it("continues a task ref without --for or a default model, with an optional PBR texture step and extra params", () => {
-    expect(makeArgs({ task: "abc", retexture: true, format: "fbx", params: ["face_limit=20000"] }, "/out")).toEqual([
+  it("continues a task ref without --for or a default model, with a plain texture step unless PBR is asked for", () => {
+    expect(chainFor({ task: "abc", retexture: true, rig: false })).toBe("texture");
+    expect(makeArgs({ task: "abc", retexture: true, pbr: true, format: "fbx", params: ["face_limit=20000"] }, "/out")).toEqual([
       "make", "abc",
       "--then", "texture:pbr=true,rig-check,rig:rig_type=biped,spec=unreal,out_format=glb,convert:fbx",
       "-p", "pbr=true",
@@ -209,7 +211,9 @@ describe("the real pinned tripo-cli", () => {
     expect(plan.valid).toBe(true);
     const rig = plan.steps.find((s) => s.name === "rig");
     if (o.rig !== false && !o.rigType) expect(rig?.payload).toMatchObject({ rig_type: "biped", spec: "unreal", out_format: "glb" });
-    if (o.prompt) expect(plan.steps[0].payload.pbr).toBe(true);
+    if (o.prompt) expect(plan.steps[0].payload.pbr).toBe(false);
+    // The rigged result is GLB, like `anim rig --out-format glb`, with no convert unless FBX was asked for.
+    if (rig) expect(rig.payload.out_format).toBe("glb");
     if (o.prompt) {
       // The cheapest priced model, and none of the premium options.
       expect(plan.steps[0].payload.model).toBe("v3.1-20260211");
@@ -262,7 +266,7 @@ describe("generate", () => {
       "make", "a cartoon knight",
       "--for", "anim",
       "--then", "rig-check,rig:rig_type=biped,spec=unreal,out_format=glb,retarget:animation=preset:walk,out_format=glb",
-      "-p", "pbr=true",
+      "-p", "pbr=false",
       "--model", "H3.1",
       "-o", jobDir,
       "--json", "--yes", "--no-open",
@@ -321,7 +325,7 @@ describe("generate", () => {
   it("lists the exact settings and the credit estimate in every result", async () => {
     const res = await make(Generate, { prompt: "a knight" }).task.run();
     expect(res.data).toMatchObject({
-      settings: { model: "H3.1", modelChoice: expect.stringContaining("default"), format: "glb", pbr: true, rig: true, spec: "unreal" },
+      settings: { model: "H3.1", modelChoice: expect.stringContaining("default"), format: "glb", pbr: false, rig: true, spec: "unreal" },
       creditEstimate: { credits: 110, scope: expect.stringContaining("Rig, retarget") },
     });
     const dry = await make(Generate, { prompt: "a knight", dryRun: true }).task.run();
@@ -510,6 +514,87 @@ describe("turnaround input", () => {
     const outDir = join(saved, "Hero", "views");
     expect(res.data).toMatchObject({ outDir, files: { front: join(outDir, "front.png"), back: join(outDir, "back.png") }, canvas: 1600 });
     expect(recorded()).toHaveLength(0);
+  });
+});
+
+describe("garment separation (segmentHint)", () => {
+  function runs() {
+    return recorded().map((r) => r.argv);
+  }
+
+  it("generates first, segments the GLB, then rigs the segmented file and imports that", async () => {
+    const { task, call } = make(Generate, { prompt: "an elf in a poncho", segmentHint: "poncho, body", animation: "idle" });
+    const res = await task.run();
+    expect(res.error?.message).toBeUndefined();
+    const jobDir = join(saved, "AnElfInAPoncho");
+
+    // Stage 1: generation only. Rigging waits for the segmentation.
+    const first = makeRun().argv;
+    expect(first).not.toContain("--for");
+    expect(first).not.toContain("--then");
+
+    const seg = runs().find((a) => a[0] === "mesh")!;
+    expect(seg.slice(0, 2)).toEqual(["mesh", "smartsegment"]);
+    // The raw GLB saved by task get --download, not a converted file.
+    expect(seg[2]).toBe(join(jobDir, "source", "model.glb"));
+    expect(seg).toEqual(expect.arrayContaining(["--seg-type", "model", "--hint", "poncho, body"]));
+
+    // Stage 2: the rig chain on the segmented file, GLB out, no convert.
+    const second = runs().filter((a) => a[0] === "make" && !a.includes("--dry-run"))[1];
+    expect(second[1]).toBe(join(jobDir, "segment", "seg_model.glb"));
+    expect(second[second.indexOf("--then") + 1]).toBe(
+      "rig-check,rig:rig_type=biped,spec=unreal,out_format=glb,retarget:animation=preset:idle,out_format=glb",
+    );
+
+    expect(call.mock.calls[0][1]).toMatchObject({ filePath: join(jobDir, "rigged", "model.glb"), kind: "skeletal" });
+    expect(res.data).toMatchObject({
+      status: "imported",
+      segmentation: { status: "segmented", hint: "poncho, body", credits: 55, taskId: "seg-9" },
+      // The fake bills 140 for each of its two makes, plus 55 for the segmentation.
+      credits: 140 + 55 + 140,
+    });
+    expect(res.data!.creditsBreakdown).toEqual(expect.arrayContaining([expect.objectContaining({ type: "smartsegment_model", credits_consumed: 55 })]));
+  });
+
+  it("states the segmentation cost before spending, and is off unless asked for", async () => {
+    const dry = await make(Generate, { prompt: "an elf", segmentHint: "poncho", dryRun: true }).task.run();
+    expect(dry.data!.creditEstimate.notes.join(" ")).toContain("55 credits");
+    expect(dry.data!.settings).toMatchObject({ segmentHint: "poncho" });
+    const plain = await make(Generate, { prompt: "an elf", dryRun: true }).task.run();
+    expect(plain.data!.creditEstimate.notes.join(" ")).not.toContain("smartsegment");
+    expect(chainFor({ prompt: "an elf" })).toContain("rig");
+  });
+
+  it("converts to FBX last in the second stage only for format=fbx", () => {
+    expect(chainFor({ segmentHint: "x", format: "fbx" })).toBe("");
+    expect(afterSegmentChain({ segmentHint: "x", format: "fbx", rig: false })).toBe("convert:fbx");
+    expect(afterSegmentChain({ segmentHint: "x" }).endsWith("out_format=glb")).toBe(true);
+  });
+
+  it("imports the segmented mesh as static when no rig was asked for, without a second make", async () => {
+    const { task, call } = make(Generate, { prompt: "a cape", rig: false, segmentHint: "cape" });
+    await task.run();
+    expect(runs().filter((a) => a[0] === "make" && !a.includes("--dry-run"))).toHaveLength(1);
+    expect(call.mock.calls[0][1]).toMatchObject({ kind: "static", filePath: join(saved, "ACape", "segment", "seg_model.glb") });
+    // No rig and no FBX: the segmented GLB is the model.
+  });
+
+  it("keeps the generated model and succeeds when the segmentation fails", async () => {
+    process.env.FAKE_TRIPO_SEGMENT = "fail";
+    const { task, call } = make(Generate, { prompt: "an elf", segmentHint: "poncho" });
+    const res = await task.run();
+    delete process.env.FAKE_TRIPO_SEGMENT;
+    expect(res.success).toBe(true);
+    expect(res.data).toMatchObject({ segmentation: { status: "failed" }, credits: 140 });
+    expect((res.data!.warnings as string[]).join(" ")).toContain("smartsegment failed");
+    expect(call.mock.calls[0][1]).toMatchObject({ kind: "static", filePath: join(saved, "AnElf", "source", "model.glb") });
+  });
+
+  it("refuses segmentHint with a task ref or a replaced chain", async () => {
+    const a = await make(Generate, { task: "abc", segmentHint: "x" }).task.run();
+    expect(a.error!.message).toContain("cannot be combined");
+    const b = await make(Generate, { prompt: "a", segmentHint: "x", then: "rig" }).task.run();
+    expect(b.error!.message).toContain("cannot be combined");
   });
 });
 

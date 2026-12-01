@@ -45,10 +45,10 @@ This runs a single `tripo make`, writes its output to `<project>/Saved/Tripo/<na
 ```
 tripo make "a stylized knight in plate armor" --for anim
   --then "rig-check,rig:rig_type=biped,spec=unreal,out_format=glb,retarget:animation=preset:idle,out_format=glb"
-  -p pbr=true --model H3.1 -o <project>/Saved/Tripo/AStylizedKnightInPlateArmor --json --yes --no-open
+  -p pbr=false --model H3.1 -o <project>/Saved/Tripo/AStylizedKnightInPlateArmor --json --yes --no-open
 ```
 
-Defaults are the cheapest the CLI can price: model H3.1, GLB output, PBR textures and standard texture quality. A premium model, `texture_quality=detailed` or `geometry_quality=detailed` is used only when you pass it through `model` or `params`. GLB is the default because the FBX conversion produced tiny scale and cracked meshes that the same task as GLB did not have.
+Defaults are the cheapest the CLI can price: model H3.1, GLB output and no PBR (`pbr=true` turns it on), the same as Tripo's own guidance. The plugin deliberately does not follow the Tripo skill's rule of defaulting to P2. A premium model, `texture_quality=detailed` or `geometry_quality=detailed` is used only when you pass it through `model` or `params`. GLB is the default because the FBX conversion produced tiny scale and cracked meshes that the same task as GLB did not have.
 
 The result lists the settings used and the credit estimate (generation only; rig, retarget, texture and convert steps are billed on top), the Tripo task ids and the credits spent. The raw GLB and `preview.png` are saved to the job folder with `tripo task get --download`, and the result gives their paths and when Tripo's download links expire. If the import cannot run, for example when ue-mcp does not give the plugin access to `asset(import_model)`, the call still succeeds with `status=generated` and the ready `asset(action="import_model", ...)` call to make next.
 
@@ -63,6 +63,40 @@ The result lists the settings used and the credit estimate (generation only; rig
 | `dryRun=true` | Returns the settings and the credit estimate without spending anything. |
 | `prepareImages=false` | Sends multiview images as they are instead of preparing them. |
 | `place`, `location`, `destination`, `name`, ... | Passed to `asset(import_model)`. |
+
+### Loadouts
+
+A loadout is a named bundle of generate settings, chosen by subject. `tripo(action="generate", loadout="humanoid", prompt="...")` applies it, and any option in the call overrides the loadout field by field. All built-ins use model H3.1 and standard texture quality.
+
+| Loadout | Settings |
+|---|---|
+| `humanoid` | `smart_low_poly`, face limit 8000, no PBR, `delight`, `texture_alignment=original_image`, `orientation=align_image`, biped rig with `spec=unreal`, GLB, skeletal import with a physics asset. The CLI selects the texture version `delight` needs; the plan shows it, and about 30 credits for generation. |
+| `creature` | Quadruped rig, GLB, face limit 20000, no PBR, skeletal import with a physics asset. |
+| `prop` | No rig, face limit 5000, no PBR, static import. |
+| `hero-prop` | No rig, face limit 30000, PBR, static import. |
+| `environment` | No rig, face limit 50000, PBR, static import with Nanite on. |
+
+`tripo(action="loadouts")` is free and lists every loadout with its resolved settings. The dry run and every result list the resolved settings and where each came from: a loadout, or the call's own option.
+
+A project adds or changes loadouts under `ue-mcp.pluginConfig.tripo.loadouts` in the project's config (`tripo` is the plugin's name without the `ue-mcp-` prefix), and every agent on the project gets them. An override replaces only the fields it names, a new name adds a loadout, `null` removes one, and `extends` starts from another loadout:
+
+```yaml
+ue-mcp:
+  pluginConfig:
+    tripo:
+      loadouts:
+        SLS character:
+          extends: humanoid
+          faceLimit: 15000
+          animation: idle
+        environment: null
+```
+
+Fields: `model`, `rig`, `rigType`, `spec`, `animation`, `pbr`, `format`, `segmentHint`, `faceLimit`, `textureQuality`, `params`, `then`, and the import options `kind`, `destination`, `importMaterials`, `importTextures`, `importAnimations`, `createPhysicsAsset`, `nanite`, `place`, `onConflict` and `save`, plus `description` and `guidance` text. Loadouts need ue-mcp 1.4.16-beta.12 or later.
+
+### Separating garments
+
+`segmentHint="poncho, body"` (also a loadout field) separates parts that generation fused. make's `--then` chain has no smartsegment step, so after generating, the plugin runs `tripo mesh smartsegment` on the raw GLB with the hint, then rigs the segmented model with the usual chain. Plain `mesh segment` fused a poncho that smartsegment separated. It costs 55 credits at list price on top of the estimate (the dry run says so), is off by default, and cannot be combined with `task` or `then`. The result's `segmentation` block has the hint, task id and credits. Tripo rescales a file it re-imports for rigging; the result warns with the factor when it is not 1. If a stage fails, the call still succeeds with the model it has and a warning.
 
 ### Turnaround images
 

@@ -136,6 +136,27 @@ if (command === "task" && argv[1] === "get") {
   process.exit(0);
 }
 
+// mesh smartsegment <glb> writes the segmented GLB, as the real task's download does.
+if (command === "mesh" && argv[1] === "smartsegment") {
+  if (process.env.FAKE_TRIPO_SEGMENT === "fail") {
+    emit({ error: "segmentation failed", exit_code: 6 });
+    process.exit(6);
+  }
+  const out = resolve(opt("-o") ?? "tripo-out");
+  mkdirSync(out, { recursive: true });
+  writeFileSync(join(out, "seg_model.glb"), "seg");
+  emit({
+    task_id: "seg-9",
+    type: "smartsegment_model",
+    status: "success",
+    credits_consumed: 55,
+    output_dir: out,
+    files: ["seg_model.glb", "mask.png", "task.json"],
+    prompt: "poncho,body",
+  });
+  process.exit(0);
+}
+
 if (command === "make") {
   if (argv.includes("--dry-run")) {
     const valid = mode !== "invalid-plan";
