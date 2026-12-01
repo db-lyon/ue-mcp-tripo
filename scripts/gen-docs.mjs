@@ -59,7 +59,22 @@ These come from a project's character and cloth work, observed in its editor and
 - Tripo's auto-skin puts garment weight on arm bones (one poncho had 48% on them). Cloth input follows the skinned pose, so a garment that hangs from the shoulders balloons or spikes when the arms move, even with simulation off. Reweight such garments to the clavicles, spine and neck, and check that the share on arm bones is 0, before any clothing data is made.
 - Tripo's auto physics asset had 12 bodies with no clavicle, neck or lower-arm bodies. Its radii looked large for a 100 cm character (unverified: the capsules were not visualized). Look at them before tuning cloth.
 - The Unreal section index is not the Tripo part number. Read the material of each section: one poncho was section 4 and section 3 was the head, and binding to the wrong section is silent.
-- Garments need to be their own part and their own material section to simulate, so use \`segmentHint\` when generation fuses them. A double-layer garment may cause chest clipping that no cloth setting removes (unverified).
+- Garments need to be their own part and their own material section to simulate, so use \`segmentHint\` when generation fuses them. A double-walled garment balloons and clips when simulated as it is; the route below simulates a single-layer sheet in its place.
+
+## Garments as cloth
+
+Generated garments are often double-walled: two sheets a short way apart that simulate separately. Simulate a single-layer sheet built from the garment and let it drive the thick garment you render. Needs ue-mcp 1.4.16-beta.13 or later. Every call below is a core ue-mcp action on the imported SkeletalMesh; each action's schema names its mesh parameter.
+
+1. Generate with \`segmentHint\` (for example \`"poncho, body"\`) so each garment comes out as its own part and its own section. Find the garment's section by its material, not by the Tripo part number.
+2. Check the skin weights: \`asset(action="read_skeletal_mesh_weight_report", sectionIndex=<garment>, boneGroups=...)\` gives each bone's share of the garment's weight. If the arms carry any of it, move it to the clavicles, spine and neck with \`asset(action="restrict_skeletal_mesh_influences", sectionIndex=<garment>, allowedBones=[...], includeChildBones=...)\`; \`restore_skeletal_mesh_snapshot\` undoes it.
+3. Check penetration: \`asset(action="measure_section_penetration", garmentSection=<garment>, bodySections=[...])\`, and push the garment out with \`asset(action="offset_section_outward", ...)\` when vertices are inside the body.
+4. Check the collision bodies: \`animation(action="check_physics_asset_fit", garmentSection=<garment>)\` lists bodies that are too large or too small and the bones that carry garment weight with no body, each with a capsule for \`animation(action="add_physics_asset_body")\`. \`animation(action="capture_physics_asset_bodies")\` renders them over the mesh.
+5. Measure the double walls: \`asset(action="measure_section_layers", garmentSection=<garment>)\` returns \`doubleWalledShare\` and \`doubleWalledAreaShare\`.
+6. Build the sheet: \`asset(action="build_garment_proxy_section", garmentSection=<garment>, bodySections=[...])\`. Run it with \`dryRun=true\` first. A sheet that misses a quality threshold is refused, nothing is written, and the result carries its report under \`quality\`, with \`quality.checks\` saying which check failed and the \`max*\`/\`min*\` parameter that loosens it. A passing sheet becomes a new render section; \`remove_skeletal_mesh_section\` removes it.
+7. Create clothing from the sheet: \`asset(action="create_clothing_from_section", lodIndex=0, sectionIndex=<sheet>, removeFromMesh=true, physicsAssetPath=...)\`. The sheet stops rendering and becomes the simulated proxy.
+8. Proxy-drive the render garment: \`asset(action="bind_cloth_to_section", lodIndex=0, sectionIndex=<garment>, clothingAsset=<the new asset's name>)\`. The result's \`clothMappingVertexCount\` is how many render vertices the proxy drives; it should match the garment section's vertex count.
+
+Paint the sheet's max distance with \`asset(action="set_cloth_weight_map")\` and read it back with \`read_cloth_weight_map\`. \`remove_clothing_asset\` undoes step 7.
 
 ---
 
