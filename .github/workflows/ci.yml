@@ -49,3 +49,8 @@ jobs:
           fi
       - if: steps.version.outputs.exists == 'false'
         run: npm ci && npm publish --access public --provenance
+      # Keep the plugins.ue-mcp.com listing (README, description) in step with npm.
+      - if: steps.version.outputs.exists == 'false'
+        env:
+          UE_MCP_PUBLISH_TOKEN: ${{ secrets.UE_MCP_PUBLISH_TOKEN }}
+        run: npx --yes ue-mcp@beta plugin publish . --readme snapshot
