@@ -50,7 +50,7 @@ tripo make "a stylized knight in plate armor" --for anim
 
 Defaults are the cheapest the CLI can price: model H3.1, GLB output and no PBR (`pbr=true` turns it on), the same as Tripo's own guidance. The plugin deliberately does not follow the Tripo skill's rule of defaulting to P2. A premium model, `texture_quality=detailed` or `geometry_quality=detailed` is used only when you pass it through `model` or `params`. GLB is the default because the FBX conversion produced tiny scale and cracked meshes that the same task as GLB did not have.
 
-The result lists the settings used and the credit estimate (generation only; rig, retarget, texture and convert steps are billed on top), the Tripo task ids and the credits spent. The raw GLB and `preview.png` are saved to the job folder with `tripo task get --download`, and the result gives their paths and when Tripo's download links expire. If the import cannot run, for example when ue-mcp does not give the plugin access to `asset(import_model)`, the call still succeeds with `status=generated` and the ready `asset(action="import_model", ...)` call to make next.
+The result lists the settings used, the credit estimate, the Tripo task ids and the credits spent. `creditEstimate.credits` is the total for every step the job runs: generation as the CLI prices it, and smartsegment, rig, retarget, texture and convert at Tripo's [list prices](https://developers.tripo3d.com/en/pricing). `creditEstimate.steps` gives each step's price, and a step without a known price (such as `decimate`) appears there as `{ step, credits: null, unpriced: true }`, which makes the total a minimum, as the message says. For example, a rigged, segmented character from a turnaround with the `humanoid` loadout costs 120 credits: 40 for generation, 55 for smartsegment and 25 for the rig. The finished result's `creditsBreakdown` lists every task that was billed, with its step and the estimate for that step beside what it cost. The raw GLB and `preview.png` are saved to the job folder with `tripo task get --download`, and the result gives their paths and when Tripo's download links expire. If the import cannot run, for example when ue-mcp does not give the plugin access to `asset(import_model)`, the call still succeeds with `status=generated` and the ready `asset(action="import_model", ...)` call to make next.
 
 | Option | Effect |
 |---|---|
@@ -60,7 +60,7 @@ The result lists the settings used and the credit estimate (generation only; rig
 | `animation` | One preset animation, such as `walk`. |
 | `format=fbx` | Adds `convert:fbx` as the last step. The default is `glb`. |
 | `params`, `model`, `then` | Extra `-p key=value` pairs, a generation model, or a replacement `--then` chain. |
-| `dryRun=true` | Returns the settings and the credit estimate without spending anything. |
+| `dryRun=true` | Returns the settings and the job's total credit estimate without spending anything. |
 | `prepareImages=false` | Sends multiview images as they are instead of preparing them. |
 | `place`, `location`, `destination`, `name`, ... | Passed to `asset(import_model)`. |
 
@@ -96,7 +96,7 @@ Fields: `model`, `rig`, `rigType`, `spec`, `animation`, `pbr`, `format`, `segmen
 
 ### Separating garments
 
-`segmentHint="poncho, body"` (also a loadout field) separates parts that generation fused. make's `--then` chain has no smartsegment step, so after generating, the plugin runs `tripo mesh smartsegment` on the raw GLB with the hint, then rigs the segmented model with the usual chain. Plain `mesh segment` fused a poncho that smartsegment separated. It costs 55 credits at list price on top of the estimate (the dry run says so), is off by default, and cannot be combined with `task` or `then`. The result's `segmentation` block has the hint, task id and credits. Tripo rescales a file it re-imports for rigging; the result warns with the factor when it is not 1. If a stage fails, the call still succeeds with the model it has and a warning.
+`segmentHint="poncho, body"` (also a loadout field) separates parts that generation fused. make's `--then` chain has no smartsegment step, so after generating, the plugin runs `tripo mesh smartsegment` on the raw GLB with the hint, then rigs the segmented model with the usual chain. Plain `mesh segment` fused a poncho that smartsegment separated. It costs 55 credits at list price, which the estimate includes along with the rig of the segmented model. It is off by default, and cannot be combined with `task` or `then`. The result's `segmentation` block has the hint, task id and credits. Tripo rescales a file it re-imports for rigging; the result warns with the factor when it is not 1. If a stage fails, the call still succeeds with the model it has and a warning.
 
 ### Garments as cloth
 

@@ -125,7 +125,8 @@ provides:
         description: >-
           Spends Tripo credits. Call it with dryRun=true first: that returns
           the exact settings, where each came from, and the credit estimate for
-          nothing, and the same call without dryRun then generates. loadout
+          nothing: the total of every step the job runs, priced per step, and a
+          minimum when a step has no known price. The same call without dryRun then generates. loadout
           picks a named bundle of settings (humanoid, creature, prop,
           hero-prop, environment, or a project's own; list them with the
           loadouts action) and options in the call override it. Prompt, image(s), turnaround views
@@ -137,7 +138,8 @@ provides:
           preset; convert:fbx runs last only for format=fbx. Output goes to
           <project>/Saved/Tripo/<name>, with the raw GLB and preview.png saved
           beside it. Every result lists the settings used and the credit
-          estimate, with the generation task ids and credits spent. The model
+          estimate, with the task ids, the credits spent and a breakdown by
+          step. The model
           is then imported with asset(import_model), kind=skeletal when rigged,
           static otherwise; if that import cannot run, the result is still
           success with status=generated and the ready asset(import_model) call

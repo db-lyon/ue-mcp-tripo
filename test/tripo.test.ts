@@ -65,7 +65,8 @@ beforeEach(() => {
 afterEach(() => {
   for (const k of [
     "UE_MCP_TRIPO_CLI", "FAKE_TRIPO_RECORD", "FAKE_TRIPO_MODE", "FAKE_TRIPO_DELAY_MS", "TRIPO_API_KEY",
-    "FAKE_TRIPO_LOGIN_STATE", "FAKE_TRIPO_LOGIN", "FAKE_TRIPO_LOGIN_EXPIRES", "FAKE_TRIPO_WHOAMI",
+    "FAKE_TRIPO_LOGIN_STATE", "FAKE_TRIPO_LOGIN", "FAKE_TRIPO_LOGIN_EXPIRES", "FAKE_TRIPO_WHOAMI", "FAKE_TRIPO_UNPRICED",
+    "FAKE_TRIPO_SEGMENT",
   ]) {
     delete process.env[k];
   }
@@ -225,6 +226,18 @@ describe("the real pinned tripo-cli", () => {
     else expect(convert).toBe(-1);
     expect(res.data!.creditEstimate).toHaveProperty("credits");
   }, 30000);
+
+  it("totals generation, smartsegment and the rig for a segmented character, offline", async () => {
+    delete process.env.UE_MCP_TRIPO_CLI;
+    delete process.env.TRIPO_API_KEY;
+    const res = await make(Generate, { prompt: "a knight", segmentHint: "hair, body", dryRun: true }).task.run();
+    expect(res.error?.message).toBeUndefined();
+    const gen = (res.data!.plan as { generation_credits_estimate: number }).generation_credits_estimate;
+    expect(gen).toBeGreaterThan(0);
+    const est = res.data!.creditEstimate as { credits: number; minimum: boolean; steps: Array<{ step: string; credits: number | null }> };
+    expect(est.steps.map((s) => s.step)).toEqual(["text_to_model", "smartsegment", "import", "rig-check", "rig"]);
+    expect(est).toMatchObject({ credits: gen + 55 + 25, minimum: false });
+  }, 30000);
 });
 
 describe("the real pinned tripo-cli with a turnaround", () => {
@@ -326,14 +339,51 @@ describe("generate", () => {
     const res = await make(Generate, { prompt: "a knight" }).task.run();
     expect(res.data).toMatchObject({
       settings: { model: "H3.1", modelChoice: expect.stringContaining("default"), format: "glb", pbr: false, rig: true, spec: "unreal" },
-      creditEstimate: { credits: 110, scope: expect.stringContaining("Rig, retarget") },
+      // Generation 110 (the fake's CLI estimate), rig-check 0, rig 25.
+      creditEstimate: { credits: 135, minimum: false, scope: expect.stringContaining("every step") },
     });
     const dry = await make(Generate, { prompt: "a knight", dryRun: true }).task.run();
     expect(dry.data).toMatchObject({
       settings: { model: "H3.1", format: "glb", command: expect.stringContaining("--model H3.1") },
-      creditEstimate: { credits: 110 },
-      message: expect.stringContaining("110 credits"),
+      creditEstimate: { credits: 135 },
+      message: expect.stringContaining("135 credits (text_to_model 110, rig 25)"),
     });
+  });
+
+  it("totals every step of the job in the estimate, at list prices", async () => {
+    const dry = await make(Generate, { prompt: "a knight", animation: "walk", format: "fbx", dryRun: true }).task.run();
+    const est = dry.data!.creditEstimate as { credits: number; minimum: boolean; steps: Array<Record<string, unknown>> };
+    expect(est.steps).toEqual([
+      { step: "text_to_model", type: "text_to_model", credits: 110, basis: "cli" },
+      { step: "rig-check", type: "animate_prerigcheck", credits: 0, basis: "list" },
+      { step: "rig", type: "animate_rig", credits: 25, basis: "list" },
+      { step: "retarget", type: "animate_retarget", credits: 10, basis: "list" },
+      { step: "convert", type: "convert_model", credits: 5, basis: "list" },
+    ]);
+    expect(est).toMatchObject({ credits: 150, minimum: false });
+    expect((dry.data!.creditEstimate as { notes: string[] }).notes.join(" ")).not.toContain("chain steps not estimated");
+  });
+
+  it("lists a step with no known price as unpriced and calls the total a minimum", async () => {
+    process.env.FAKE_TRIPO_UNPRICED = "1";
+    const dry = await make(Generate, { prompt: "a knight", then: "decimate:face_limit=5000,rig", dryRun: true }).task.run();
+    const est = dry.data!.creditEstimate as { credits: number; minimum: boolean; steps: Array<Record<string, unknown>> };
+    expect(est.steps).toEqual([
+      expect.objectContaining({ step: "text_to_model", credits: null, unpriced: true }),
+      expect.objectContaining({ step: "decimate", credits: null, unpriced: true }),
+      expect.objectContaining({ step: "rig", credits: 25 }),
+    ]);
+    expect(est).toMatchObject({ credits: 25, minimum: true });
+    expect(dry.data!.message).toContain("at least 25 credits");
+    expect(dry.data!.message).toContain("the total is a minimum");
+  });
+
+  it("names every billed step in the finished breakdown beside its estimate", async () => {
+    const res = await make(Generate, { prompt: "a knight" }).task.run();
+    expect(res.data!.creditsBreakdown).toEqual([
+      { task_id: "gen-1", type: "text_to_model", credits_consumed: 110, step: "text_to_model", estimated: 110 },
+      { task_id: "rig-2", type: "animate_rig", credits_consumed: 30, step: "rig", estimated: 25 },
+    ]);
   });
 
   it("returns a ready import call instead of throwing when the core import has no registry", async () => {
@@ -563,6 +613,23 @@ describe("garment separation (segmentHint)", () => {
     const plain = await make(Generate, { prompt: "an elf", dryRun: true }).task.run();
     expect(plain.data!.creditEstimate.notes.join(" ")).not.toContain("smartsegment");
     expect(chainFor({ prompt: "an elf" })).toContain("rig");
+  });
+
+  it("puts the segmentation and the rig of the segmented file in the estimate's total", async () => {
+    const dry = await make(Generate, { prompt: "an elf", segmentHint: "poncho", dryRun: true }).task.run();
+    const est = dry.data!.creditEstimate as { credits: number; steps: Array<{ step: string; credits: number | null }> };
+    expect(est.steps.map((s) => [s.step, s.credits])).toEqual([
+      ["text_to_model", 110], ["smartsegment", 55], ["import", 0], ["rig-check", 0], ["rig", 25],
+    ]);
+    expect(est.credits).toBe(110 + 55 + 25);
+    expect(dry.data!.message).toContain("190 credits (text_to_model 110, smartsegment 55, rig 25)");
+  });
+
+  it("lists every billed step of a segmented job, the generation included", async () => {
+    const res = await make(Generate, { prompt: "an elf in a poncho", segmentHint: "poncho, body" }).task.run();
+    const steps = (res.data!.creditsBreakdown as Array<{ step: string; estimated?: number | null }>).map((b) => [b.step, b.estimated]);
+    // The fake's makes each report generation and rig; the estimate has one generation, so the second has none to compare.
+    expect(steps).toEqual([["text_to_model", 110], ["rig", 25], ["smartsegment", 55], ["text_to_model", null], ["rig", null]]);
   });
 
   it("converts to FBX last in the second stage only for format=fbx", () => {

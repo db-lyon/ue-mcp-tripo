@@ -23,6 +23,15 @@ import {
 } from "../shared/cli.js";
 import { configOf, loadoutsFrom, resolveOptions, type Sources } from "../shared/loadouts.js";
 import { prepareViews, resolveViews, VIEW_KEYS, type PrepareResult } from "../shared/images.js";
+import {
+  annotateBreakdown,
+  describeEstimate,
+  parseChain,
+  priceStep,
+  totalOf,
+  type CreditEstimate,
+  type PricedStep,
+} from "../shared/pricing.js";
 
 /**
  * The generation model when the caller names none. H3.1 is the cheapest model
@@ -100,6 +109,8 @@ interface Job {
   import: Record<string, unknown>;
   /** What the pre-flight dry run said this job costs and sends. */
   plan?: PlanSummary;
+  /** The whole job's credit estimate, every step priced. */
+  estimate?: CreditEstimate;
   warnings?: string[];
   /** Garment separation: smartsegment on the generated GLB, then the rig chain on the result. */
   segment?: { hint: string; chain: string; rig: boolean };
@@ -109,7 +120,8 @@ interface Job {
 
 interface PlanSummary {
   model?: string;
-  steps: Array<{ name: string; payload: Record<string, unknown> }>;
+  steps: Array<{ name: string; task_type?: string; payload: Record<string, unknown> }>;
+  /** The CLI's estimate for the generation step alone. */
   creditEstimate: number | null;
   notes: string[];
   warnings: string[];
@@ -279,25 +291,59 @@ export function linkExpiry(output: unknown, now = Date.now()): { expiresAt: stri
 }
 
 function planSummary(plan: Record<string, unknown>): PlanSummary {
-  const steps = (plan.steps as Array<{ name: string; payload: Record<string, unknown> }> | undefined) ?? [];
+  const steps = (plan.steps as Array<{ name: string; task_type?: string; payload: Record<string, unknown> }> | undefined) ?? [];
   const estimate = plan.generation_credits_estimate;
   return {
     model: plan.model as string | undefined,
-    steps: steps.map((s) => ({ name: s.name, payload: s.payload })),
+    steps: steps.map((s) => ({ name: s.name, task_type: s.task_type, payload: s.payload })),
     creditEstimate: typeof estimate === "number" ? estimate : null,
-    notes: [...((plan.cost_notes as string[] | undefined) ?? [])],
+    // The CLI prices generation only and says so; this plugin prices the chain too.
+    notes: ((plan.cost_notes as string[] | undefined) ?? []).map((n) => n.replace("; chain steps not estimated", "")),
     warnings: [...((plan.warnings as string[] | undefined) ?? [])],
   };
+}
+
+/** Chain step names, as opposed to the generation step the CLI names by its task type. */
+const CHAIN_STEPS = new Set(["texture", "convert", "rig-check", "rig", "retarget", "segment", "complete", "decimate", "uv", "edit", "smartsegment"]);
+
+/**
+ * Every step the job runs, priced: the CLI's plan (generation, then its
+ * chain), and with segmentHint the smartsegment task and the second make that
+ * imports the segmented file and runs the rig chain on it.
+ */
+export function estimateFor(o: Options, plan: PlanSummary): CreditEstimate {
+  const steps: PricedStep[] = [];
+  for (const s of plan.steps) {
+    if (CHAIN_STEPS.has(s.name)) {
+      steps.push(priceStep(s.name, s.payload));
+      continue;
+    }
+    const type = s.task_type ?? s.name.replace(/-/g, "_");
+    if (type === "import_model") steps.push(priceStep("import"));
+    else if (plan.creditEstimate != null) steps.push({ step: type, type, credits: plan.creditEstimate, basis: "cli" });
+    else steps.push({ step: type, type, credits: null, unpriced: true, note: "the CLI publishes no price for this model" });
+  }
+  const notes = [...plan.notes];
+  if (o.segmentHint) {
+    steps.push(priceStep("smartsegment", { seg_type: "model" }));
+    const after = parseChain(afterSegmentChain(o));
+    if (after.length) steps.push(priceStep("import"), ...after.map((s) => priceStep(s.name, s.payload)));
+    notes.push(SEGMENT_COST_NOTE);
+  }
+  return totalOf(steps, notes);
 }
 
 const SEGMENT_TIMEOUT_MS = 15 * 60_000;
 const RIG_TIMEOUT_MS = 20 * 60_000;
 
 const SEGMENT_COST_NOTE =
-  "segmentHint adds a mesh smartsegment task on the generated GLB: 55 credits at list price, not in the estimate above, plus the rig steps.";
+  "segmentHint adds a mesh smartsegment task on the generated GLB (55 credits at list price), then rigs the segmented file; both are in the estimate.";
 
-const ESTIMATE_SCOPE =
-  "The estimate covers the generation step at list price. Rig, retarget, texture and convert steps are billed on top and are not estimated.";
+/** The estimate a job recorded, or for a job.json written before every step was priced, its generation estimate. */
+function estimateOf(job: Job): Record<string, unknown> | undefined {
+  if (job.estimate) return { ...job.estimate };
+  return job.plan ? { credits: job.plan.creditEstimate, notes: job.plan.notes, scope: "generation step only (recorded by an earlier version)" } : undefined;
+}
 
 /** The settings a run uses, exactly as sent: the options that shape it plus the CLI's own request bodies. */
 function settingsOf(
@@ -420,15 +466,10 @@ export default class Generate extends UeMcpTask<Options> {
     const rawPlan = planRun.json as Record<string, unknown> | undefined;
     const havePlan = !!rawPlan && rawPlan.dry_run === true;
     const plan = havePlan ? planSummary(rawPlan!) : undefined;
-    if (plan && o.segmentHint) plan.notes.push(SEGMENT_COST_NOTE);
     warnings.push(...resolved.warnings);
     const settings = settingsOf(o, args, plan, { loadout: resolved.loadout, sources: resolved.sources });
     if (resolved.guidance) settings.loadoutGuidance = resolved.guidance;
-    const estimate = {
-      credits: plan?.creditEstimate ?? null,
-      notes: plan?.notes ?? [],
-      scope: ESTIMATE_SCOPE,
-    };
+    const estimate = plan ? estimateFor(o, plan) : undefined;
 
     if (o.dryRun) {
       if (!havePlan) throw new Error(`tripo make --dry-run exited ${planRun.exitCode} without a plan.\n${tail(planRun.stderr)}`);
@@ -442,8 +483,8 @@ export default class Generate extends UeMcpTask<Options> {
         warnings,
         import: importOptions(o, name),
         message:
-          `Nothing was spent. ${estimate.credits != null ? `Generation is estimated at ${estimate.credits} credits. ` : "The CLI cannot estimate this model. "}` +
-          `${ESTIMATE_SCOPE} Run the same call without dryRun to generate.`,
+          `Nothing was spent. The whole job is estimated at ${describeEstimate(estimate!)}, at Tripo's list prices. ` +
+          `Run the same call without dryRun to generate.`,
       };
       if (rawPlan!.valid === false) {
         return { success: false, data, error: new Error(`The plan is not valid: ${(rawPlan!.errors as string[] | undefined)?.join("; ")}`) };
@@ -459,7 +500,7 @@ export default class Generate extends UeMcpTask<Options> {
     const child = startDetached(args, { cwd: base, stdoutFile: join(jobDir, "make.json"), stderrFile: join(jobDir, "make.log") });
     const job: Job = {
       name, args, cwd: base, pid: child.pid, startedAt: new Date().toISOString(), import: importOptions(o, name),
-      plan, settings, prepared, warnings,
+      plan, estimate, settings, prepared, warnings,
       segment: o.segmentHint ? { hint: o.segmentHint, chain: afterSegmentChain(o), rig: o.rig !== false } : undefined,
     };
     writeFileSync(join(jobDir, "job.json"), JSON.stringify(job, null, 2));
@@ -493,7 +534,7 @@ export default class Generate extends UeMcpTask<Options> {
         pid: job.pid,
         taskIds: ids,
         settings: job.settings,
-        creditEstimate: job.plan ? { credits: job.plan.creditEstimate, notes: job.plan.notes, scope: ESTIMATE_SCOPE } : undefined,
+        creditEstimate: estimateOf(job),
         preparedImages: job.prepared,
         resume: { action: "generate", resume: jobDir },
         message:
@@ -556,7 +597,13 @@ export default class Generate extends UeMcpTask<Options> {
     const raw = await this.saveRaw(String(taskIds[0] ?? result.task_id), taskIds.length > 1 ? join(jobDir, "source") : jobDir, job.cwd, warnings);
     const previewFile = raw.preview ?? (result.preview ? resolve(job.cwd, String(result.preview)) : undefined);
     let credits = result.credits_consumed as number | undefined;
-    let creditsBreakdown = result.credits_breakdown as unknown;
+    // The CLI lists a breakdown only when more than one task billed; a single
+    // task still goes in, so the breakdown names every step that was paid for.
+    let creditsBreakdown: Array<Record<string, unknown>> = breakdown.length
+      ? (breakdown as unknown as Array<Record<string, unknown>>)
+      : typeof credits === "number"
+        ? [{ task_id: result.task_id, type: result.type, credits_consumed: credits }]
+        : [];
     let segmentation: Record<string, unknown> | undefined;
     if (job.segment) {
       const glb = raw.glb ?? (extname(modelFile).toLowerCase() === ".glb" ? modelFile : undefined);
@@ -569,9 +616,10 @@ export default class Generate extends UeMcpTask<Options> {
       }
       if (seg.credits) {
         credits = (credits ?? 0) + seg.credits;
-        creditsBreakdown = [...((creditsBreakdown as unknown[] | undefined) ?? []), ...seg.breakdown];
+        creditsBreakdown = [...creditsBreakdown, ...(seg.breakdown as Array<Record<string, unknown>>)];
       }
     }
+    const estimate = job.estimate;
     const files = { glb: raw.glb, preview: previewFile, modelFile, jobDir };
 
     const summary = {
@@ -592,10 +640,10 @@ export default class Generate extends UeMcpTask<Options> {
       taskId: result.task_id,
       taskIds,
       credits,
-      creditsBreakdown,
+      creditsBreakdown: annotateBreakdown(creditsBreakdown, estimate),
       segmentation,
       settings: job.settings,
-      creditEstimate: job.plan ? { credits: job.plan.creditEstimate, notes: job.plan.notes, scope: ESTIMATE_SCOPE } : undefined,
+      creditEstimate: estimateOf(job),
       preparedImages: job.prepared,
     };
 
