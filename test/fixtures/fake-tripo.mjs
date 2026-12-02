@@ -28,6 +28,46 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const command = argv[0];
 
+/** A GLB holding only a JSON chunk: enough for the plugin, which reads nodes, meshes and accessors. */
+function glb(json) {
+  let body = Buffer.from(JSON.stringify(json), "utf8");
+  body = Buffer.concat([body, Buffer.alloc((4 - (body.length % 4)) % 4, 0x20)]);
+  const head = Buffer.alloc(20);
+  head.writeUInt32LE(0x46546c67, 0);
+  head.writeUInt32LE(2, 4);
+  head.writeUInt32LE(20 + body.length, 8);
+  head.writeUInt32LE(body.length, 12);
+  head.writeUInt32LE(0x4e4f534a, 16);
+  return Buffer.concat([head, body]);
+}
+
+/**
+ * Two parts in the shape real smartsegment output has: tripo_part_N nodes,
+ * tripo_mesh_N meshes and Material_tripo_part_N materials. Unrigged, each node
+ * carries a translation; rigged, the nodes are skinned under an Armature and
+ * the positions are in model space, as Tripo's rigged GLBs are.
+ */
+function partsGlb(rigged) {
+  const accessors = [
+    { count: 300, min: [-0.1, -0.5, -0.2], max: [0.1, 0.5, 0.2] }, { count: 900 },
+    { count: 120, min: [-0.15, -0.2, -0.3], max: [0.15, 0.2, 0.3] }, { count: 360 },
+  ];
+  const nodes = [0, 1].map((i) => ({
+    name: `tripo_part_${i}`,
+    mesh: i,
+    ...(rigged ? { skin: 0 } : { translation: i === 0 ? [0, 0.5, 0] : [0, 0.6, 0] }),
+  }));
+  if (rigged) nodes.push({ name: "Armature", children: [0, 1] });
+  return glb({
+    asset: { generator: "Tripo", version: "2.0" },
+    scenes: [{ nodes: rigged ? [2] : [0, 1] }],
+    nodes,
+    meshes: [0, 1].map((i) => ({ name: rigged ? `tripo_part_${i}` : `tripo_mesh_${i}`, primitives: [{ attributes: { POSITION: i * 2 }, indices: i * 2 + 1, material: i }] })),
+    accessors,
+    materials: [0, 1].map((i) => ({ name: `Material_tripo_part_${i}` })),
+  });
+}
+
 if (command === "balance") {
   emit({ balance: 1200, frozen: 200 });
   process.exit(0);
@@ -114,15 +154,23 @@ if (command === "task" && mode === "fail") {
 // task get --download writes the raw GLB, preview.png and task.json, like downloadArtifacts.
 if (command === "task" && argv[1] === "get") {
   const id = argv[2];
-  const detail = {
-    task_id: id,
-    type: "text_to_model",
-    status: "success",
-    output: {
-      model: `https://cdn.example/${id}/model.glb?Expires=${process.env.FAKE_TRIPO_EXPIRES ?? "1900000000"}&Signature=x`,
-      rendered_image: `https://cdn.example/${id}/preview.webp?Expires=1900000000`,
-    },
-  };
+  // A smartsegment task's labels are in output.prompt, which only task get returns.
+  const detail = id.startsWith("seg-")
+    ? {
+        task_id: id,
+        type: "smartsegment_model",
+        status: "success",
+        output: { prompt: process.env.FAKE_TRIPO_SEG_PROMPT ?? "body, poncho", seg_model_url: `https://cdn.example/${id}/seg_model.glb?Expires=1900000000` },
+      }
+    : {
+        task_id: id,
+        type: "text_to_model",
+        status: "success",
+        output: {
+          model: `https://cdn.example/${id}/model.glb?Expires=${process.env.FAKE_TRIPO_EXPIRES ?? "1900000000"}&Signature=x`,
+          rendered_image: `https://cdn.example/${id}/preview.webp?Expires=1900000000`,
+        },
+      };
   if (argv.includes("--download")) {
     const out = resolve(opt("-o") ?? "tripo-out");
     mkdirSync(out, { recursive: true });
@@ -144,7 +192,8 @@ if (command === "mesh" && argv[1] === "smartsegment") {
   }
   const out = resolve(opt("-o") ?? "tripo-out");
   mkdirSync(out, { recursive: true });
-  writeFileSync(join(out, "seg_model.glb"), "seg");
+  writeFileSync(join(out, "seg_model.glb"), partsGlb(false));
+  // Like the real command's result: no prompt; the labels are on the task.
   emit({
     task_id: "seg-9",
     type: "smartsegment_model",
@@ -152,7 +201,6 @@ if (command === "mesh" && argv[1] === "smartsegment") {
     credits_consumed: 55,
     output_dir: out,
     files: ["seg_model.glb", "mask.png", "task.json"],
-    prompt: "poncho,body",
   });
   process.exit(0);
 }
@@ -225,7 +273,8 @@ if (command === "make") {
     process.exit(0);
   }
   const ext = convert ? "fbx" : "glb";
-  writeFileSync(join(out, `model.${ext}`), ext);
+  // A make of a segmented GLB rigs it: the output keeps the parts, skinned.
+  writeFileSync(join(out, `model.${ext}`), ext === "glb" && /\.glb$/i.test(argv[1]) ? partsGlb(true) : ext);
   writeFileSync(join(out, "preview.png"), "png");
   emit({
     task_id: convert ? "convert-3" : "rig-2",
