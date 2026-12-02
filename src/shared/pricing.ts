@@ -18,8 +18,8 @@ export interface PricedStep {
   type?: string;
   credits: number | null;
   unpriced?: true;
-  /** Where the price comes from: the CLI's own estimate, Tripo's list, or a billed job. */
-  basis?: "cli" | "list" | "observed";
+  /** Where the price comes from: the CLI's own estimate, Tripo's list, a billed job, or a step that runs in the editor for nothing. */
+  basis?: "cli" | "list" | "observed" | "editor";
   note?: string;
 }
 

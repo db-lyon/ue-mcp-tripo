@@ -21,6 +21,7 @@ export const LOADOUT_FIELDS = [
   "pbr",
   "format",
   "segmentHint",
+  "fitTo",
   "faceLimit",
   "textureQuality",
   "params",

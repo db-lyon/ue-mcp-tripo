@@ -62,6 +62,7 @@ The result lists the settings used, the credit estimate, the Tripo task ids and 
 | `params`, `model`, `then` | Extra `-p key=value` pairs, a generation model, or a replacement `--then` chain. |
 | `dryRun=true` | Returns the settings and the job's total credit estimate without spending anything. |
 | `prepareImages=false` | Sends multiview images as they are instead of preparing them. |
+| `fitTo` | Fits the rigged model onto a project skeleton instead of importing it on its own. See [Fitting to a project skeleton](#fitting-to-a-project-skeleton). |
 | `place`, `location`, `destination`, `name`, ... | Passed to `asset(import_model)`. |
 
 ### Loadouts
@@ -92,11 +93,36 @@ ue-mcp:
         environment: null
 ```
 
-Fields: `model`, `rig`, `rigType`, `spec`, `animation`, `pbr`, `format`, `segmentHint`, `faceLimit`, `textureQuality`, `params`, `then`, and the import options `kind`, `destination`, `importMaterials`, `importTextures`, `importAnimations`, `createPhysicsAsset`, `nanite`, `place`, `onConflict` and `save`, plus `description` and `guidance` text. Loadouts need ue-mcp 1.4.16-beta.12 or later.
+Fields: `model`, `rig`, `rigType`, `spec`, `animation`, `pbr`, `format`, `segmentHint`, `fitTo`, `faceLimit`, `textureQuality`, `params`, `then`, and the import options `kind`, `destination`, `importMaterials`, `importTextures`, `importAnimations`, `createPhysicsAsset`, `nanite`, `place`, `onConflict` and `save`, plus `description` and `guidance` text. Loadouts need ue-mcp 1.4.16-beta.12 or later.
 
 ### Separating garments
 
 `segmentHint="poncho, body"` (also a loadout field) separates parts that generation fused. make's `--then` chain has no smartsegment step, so after generating, the plugin runs `tripo mesh smartsegment` on the raw GLB with the hint, then rigs the segmented model with the usual chain. Plain `mesh segment` fused a poncho that smartsegment separated. It costs 55 credits at list price, which the estimate includes along with the rig of the segmented model. It is off by default, and cannot be combined with `task` or `then`. The result's `segmentation` block has the hint, task id, credits and smartsegment's part labels (`labels`). The result's `parts` lists each part of the imported model as `{ node, label, material, bounds, verts, tris }`, with bounds in meters on glTF axes (Y up). Tripo names the parts `tripo_part_0` onwards and keeps those names and their order through the rig. smartsegment does not say which label belongs to which part, and in real jobs the label order differed from the part order, so the plugin leaves the nodes named as they are and sets each `label` to null. Match labels to parts by their bounds, and find a part's Unreal section by its material. Tripo rescales a file it re-imports for rigging; the result warns with the factor when it is not 1. If a stage fails, the call still succeeds with the model it has and a warning.
+
+### Fitting to a project skeleton
+
+A `spec=unreal` rig has the mannequin's bone names but its own bone frames, size (1 m) and forward axis (+X), so it cannot play the project's mannequin animations or join the project skeleton as it is. `fitTo` fixes that after rigging: generate passes the rigged model to ue-mcp's `asset(fit_rigged_mesh_to_skeleton)`, which imports it as SkeletalMeshes on the project skeleton in place of `asset(import_model)`.
+
+```
+tripo(action="generate", loadout="humanoid", views={...}, segmentHint="poncho, body",
+      fitTo={ referenceMesh: "/Game/Characters/Mannequins/Meshes/SKM_Manny",
+              targetSkeleton: "/Game/Characters/Mannequins/Meshes/SK_Mannequin",
+              targetHeight: "match" })
+```
+
+| Field | Meaning |
+|---|---|
+| `referenceMesh` | A SkeletalMesh on the project skeleton. Required. |
+| `targetSkeleton` | That mesh's Skeleton, which the fitted meshes use. Required. |
+| `targetHeight` | `"match"` (default) takes the reference mesh's height, `"source"` keeps the model's, and a number is the height in cm. |
+| `pieceNodes` | Splits the model into several meshes: `{ Body: ["tripo_part_0"], Poncho: ["tripo_part_3", "tripo_part_4"] }`. Leave it out for one mesh. |
+| `destination` | Content folder for the fitted meshes. Defaults to generate's `destination`. |
+| `namePrefix` | Defaults to `SKM_`, which names one mesh `SKM_<name>`, or `SKM_<name>_` with pieces, which gives `SKM_<name>_Body`. |
+| `replaceExisting` | Replaces a mesh already at an output path when nothing references it. Defaults to false. |
+
+`pieceNodes` names each part by its GLB node (`tripo_part_N`) or its material slot (`Material_tripo_part_N`). smartsegment's labels cannot be used there, because nothing in its output ties a label to a part. The node numbers differ between jobs, so the usual route is to generate without `pieceNodes`, identify the parts from their bounds in the result's `parts` (hair highest, feet lowest), and run the result's `fit.call` again with `pieceNodes` added. A fit job lists `parts` even when it was not segmented. The dry run warns about a name that does not look like a part name, and the fit refuses a name the model does not have, so check the names before spending credits.
+
+The fit runs in the editor and costs no Tripo credits; the dry run lists it as a step at 0 credits along with the call it will make. The result's `fit` block has the fitted `assets` (each with its `piece`, `assetPath` and `skeleton`), `finalHeightCm` and the fit `report`, which includes `jointErrorSummary.maxErrorCm`, `unmatchedWeightGroups` and `placedBones`. The fit needs ue-mcp 1.4.16-beta.16 or later. When it cannot run, because ue-mcp is older or the fit refused the input, the rigged model is imported as it is and the call still succeeds, with a warning and the ready call in `fitCall`. `fitTo` also works as a loadout field, so a project can name its skeleton once.
 
 ### Garments as cloth
 
