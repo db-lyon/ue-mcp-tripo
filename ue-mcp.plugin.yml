@@ -143,7 +143,12 @@ provides:
           is then imported with asset(import_model), kind=skeletal when rigged,
           static otherwise; if that import cannot run, the result is still
           success with status=generated and the ready asset(import_model) call
-          to make next. When make outlasts waitSec (or wait=false) it returns
+          to make next. fitTo fits the rigged model onto a project skeleton
+          with asset(fit_rigged_mesh_to_skeleton) in place of that import
+          (0 credits, ue-mcp 1.4.16-beta.16 or later) and returns the fitted
+          assets per piece, the final height and the fit report; when the fit
+          cannot run, the rigged model is imported as it is, with a warning
+          and the ready fitCall. When make outlasts waitSec (or wait=false) it returns
           status=pending and the generate(resume=<jobDir>) call that finishes.
           Turnaround views are prepared first; see prepare_images.
         schema:
@@ -162,6 +167,7 @@ provides:
           retexture:          { type: boolean, description: "Add a texture step first (for an untextured task ref)" }
           pbr:                { type: boolean, description: "PBR textures (default false, as in Tripo's guidance)" }
           segmentHint:        { type: string, description: "Separate garments or parts: after generating, runs mesh smartsegment on the GLB with this hint (e.g. \"poncho, body\"), then rigs the segmented model. Adds 55 credits at list price; off by default. Not with task or then. The result lists smartsegment's labels and each part's node, material, bounds and counts; the labels are not in part order" }
+          fitTo:              { type: object, description: "Fit the rigged model onto a project skeleton after rigging, instead of importing it on its own skeleton: { referenceMesh (a SkeletalMesh on the project skeleton), targetSkeleton (its Skeleton), targetHeight? (\"match\" default | \"source\" | cm), pieceNodes? ({ Piece: [\"tripo_part_N\" or \"Material_tripo_part_N\", ...] }; omit for one mesh), destination?, namePrefix?, replaceExisting? }. pieceNodes names parts by node or material slot, never by smartsegment label: labels are tied to no node. Read the parts' bounds in a result's parts, then rerun its fitCall with pieceNodes. Needs rig=true" }
           format:             { type: string, description: "glb (default) | fbx (adds convert:fbx as the last step)" }
           model:              { type: string, description: "Generation model, passed as --model. Default H3.1, the cheapest the CLI can price; P2 and P1 only when asked" }
           params:             { type: array, description: "Extra make -p key=value pairs, e.g. [\"face_limit=20000\"]. Premium options such as texture_quality=detailed go here, only when asked" }

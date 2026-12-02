@@ -98,7 +98,102 @@ interface Options {
   segmentHint?: string;
   faceLimit?: number;
   textureQuality?: string;
+  fitTo?: FitTo;
 }
+
+/**
+ * Fit the rigged model onto a project skeleton after rigging, through core's
+ * asset(fit_rigged_mesh_to_skeleton). Field names are that action's own, so a
+ * fitTo block and the fit call it becomes read the same.
+ */
+export interface FitTo {
+  /** A SkeletalMesh on the project skeleton, e.g. /Game/Characters/Mannequins/Meshes/SKM_Manny. */
+  referenceMesh: string;
+  /** That mesh's Skeleton, which the fitted pieces are built on. */
+  targetSkeleton: string;
+  /** "match" (default) takes referenceMesh's height, "source" keeps the model's, a number is cm. */
+  targetHeight?: "match" | "source" | number;
+  /**
+   * Piece name to the GLB node names (tripo_part_N) or material slot names
+   * (Material_tripo_part_N) that make it up. Omit it for one mesh. smartsegment's
+   * labels cannot be used here: they are not tied to any node.
+   */
+  pieceNodes?: Record<string, string[]>;
+  /** Content folder for the fitted meshes (default generate's destination). */
+  destination?: string;
+  /** Asset name prefix (default SKM_<name>_ with pieceNodes, else SKM_, giving SKM_<name>). */
+  namePrefix?: string;
+  /** Replace a mesh already at an output path when nothing references it (default false). */
+  replaceExisting?: boolean;
+}
+
+/** The core action fitTo calls, and the first ue-mcp version that has it. */
+export const FIT_ACTION = "asset.fit_rigged_mesh_to_skeleton";
+export const FIT_MIN_SERVER = "1.4.16-beta.16";
+
+const FIT_KEYS = ["referenceMesh", "targetSkeleton", "targetHeight", "pieceNodes", "destination", "namePrefix", "replaceExisting"];
+
+/** The names a Tripo part goes by in its GLB: tripo_part_N nodes, tripo_mesh_N meshes, Material_tripo_part_N slots. */
+const PART_NAME = /tripo_(part|mesh)_\d+/i;
+
+/**
+ * Checks a fitTo block before anything is spent. Throws on a block the fit
+ * action would refuse; returns warnings for piece names that do not look like
+ * Tripo part names, since smartsegment's labels match no node.
+ */
+export function checkFitTo(raw: unknown, o: { rig?: boolean }): { fit: FitTo; warnings: string[] } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("fitTo must be an object: { referenceMesh, targetSkeleton, targetHeight?, pieceNodes?, destination?, namePrefix?, replaceExisting? }.");
+  }
+  const f = raw as Record<string, unknown>;
+  const renamed: Record<string, string> = { height: "targetHeight", pieces: "pieceNodes" };
+  for (const k of Object.keys(f)) {
+    if (renamed[k]) throw new Error(`fitTo takes ${renamed[k]}, the fit action's own name, in place of ${k}.`);
+    if (!FIT_KEYS.includes(k)) throw new Error(`fitTo has no field "${k}". Its fields are ${FIT_KEYS.join(", ")}.`);
+  }
+  for (const k of ["referenceMesh", "targetSkeleton"]) {
+    if (typeof f[k] !== "string" || !f[k]) throw new Error(`fitTo.${k} is required: the asset path of the project's ${k === "referenceMesh" ? "SkeletalMesh" : "Skeleton"}.`);
+  }
+  if (o.rig === false) throw new Error("fitTo fits a rigged model onto a project skeleton, so it cannot be combined with rig=false.");
+  const h = f.targetHeight;
+  if (h !== undefined && h !== "match" && h !== "source" && !(typeof h === "number" && Number.isFinite(h) && h > 0)) {
+    throw new Error('fitTo.targetHeight is "match" (the reference mesh\'s height), "source" (the model\'s own) or a number of cm above 0.');
+  }
+  for (const k of ["destination", "namePrefix"]) {
+    if (f[k] !== undefined && typeof f[k] !== "string") throw new Error(`fitTo.${k} must be a string.`);
+  }
+  if (f.replaceExisting !== undefined && typeof f.replaceExisting !== "boolean") throw new Error("fitTo.replaceExisting must be true or false.");
+  const warnings: string[] = [];
+  if (f.pieceNodes !== undefined) {
+    const p = f.pieceNodes;
+    if (!p || typeof p !== "object" || Array.isArray(p) || Object.keys(p).length === 0) {
+      throw new Error("fitTo.pieceNodes maps each piece name to a list of node or material slot names, e.g. { Body: [\"tripo_part_0\"], Hair: [\"tripo_part_3\"] }. Omit it for one mesh.");
+    }
+    for (const [piece, nodes] of Object.entries(p as Record<string, unknown>)) {
+      if (!Array.isArray(nodes) || nodes.length === 0 || nodes.some((n) => typeof n !== "string" || !n)) {
+        throw new Error(`fitTo.pieceNodes.${piece} must be a non-empty list of node or material slot names.`);
+      }
+      const odd = (nodes as string[]).filter((n) => !PART_NAME.test(n));
+      if (odd.length) {
+        warnings.push(
+          `fitTo.pieceNodes.${piece} names ${odd.map((n) => JSON.stringify(n)).join(", ")}, which ${odd.length > 1 ? "are" : "is"} not a Tripo part name. ` +
+            `Name parts by node (tripo_part_N) or material slot (Material_tripo_part_N): smartsegment's labels are tied to no node, ` +
+            `and the fit refuses a name the model does not have (the rigged model is then imported as it is, with the fit call to retry).`,
+        );
+      }
+    }
+  }
+  return { fit: f as unknown as FitTo, warnings };
+}
+
+/** The fit's line in the estimate: it runs in the editor, so it costs no Tripo credits. */
+const FIT_STEP: PricedStep = {
+  step: "fit",
+  type: "fit_rigged_mesh_to_skeleton",
+  credits: 0,
+  basis: "editor",
+  note: "asset(fit_rigged_mesh_to_skeleton) runs in the editor through ue-mcp; no Tripo credits",
+};
 
 /** What job.json records, so resume needs nothing but the job folder. */
 interface Job {
@@ -115,6 +210,8 @@ interface Job {
   warnings?: string[];
   /** Garment separation: smartsegment on the generated GLB, then the rig chain on the result. */
   segment?: { hint: string; chain: string; rig: boolean };
+  /** fitTo, checked: fit the rigged model onto this skeleton instead of importing it as it is. */
+  fit?: FitTo;
   settings?: Record<string, unknown>;
   prepared?: PrepareSummary;
 }
@@ -331,6 +428,7 @@ export function estimateFor(o: Options, plan: PlanSummary): CreditEstimate {
     if (after.length) steps.push(priceStep("import"), ...after.map((s) => priceStep(s.name, s.payload)));
     notes.push(SEGMENT_COST_NOTE);
   }
+  if (o.fitTo) steps.push({ ...FIT_STEP });
   return totalOf(steps, notes);
 }
 
@@ -397,6 +495,7 @@ function settingsOf(
     animation: o.animation,
     pbr: pbrOn(o),
     segmentHint: o.segmentHint,
+    fitTo: o.fitTo,
     scenario: args.includes("--for") ? args[args.indexOf("--for") + 1] : undefined,
     chain: args.includes("--then") ? args[args.indexOf("--then") + 1] : undefined,
     params: o.params,
@@ -407,9 +506,42 @@ function settingsOf(
 
 /** The asset(import_model) call that imports a file, ready to run. */
 export function importCallFor(params: Record<string, unknown>): string {
-  const order = ["filePath", "kind", "destination", "name"];
+  return assetCall("import_model", params, ["filePath", "kind", "destination", "name"]);
+}
+
+/** The asset(fit_rigged_mesh_to_skeleton) call fitTo makes, ready to run. */
+export function fitCallFor(params: Record<string, unknown>): string {
+  return assetCall("fit_rigged_mesh_to_skeleton", params, ["sourceFile", "referenceMesh", "targetSkeleton", "destination", "targetHeight", "pieceNodes", "namePrefix"]);
+}
+
+function assetCall(action: string, params: Record<string, unknown>, order: string[]): string {
   const keys = [...order.filter((k) => params[k] !== undefined), ...Object.keys(params).filter((k) => !order.includes(k) && params[k] !== undefined)];
-  return `asset(action="import_model", ${keys.map((k) => `${k}=${JSON.stringify(params[k])}`).join(", ")})`;
+  return `asset(action="${action}", ${keys.map((k) => `${k}=${JSON.stringify(params[k])}`).join(", ")})`;
+}
+
+/**
+ * The fit action's parameters for fitTo. Without pieceNodes the action names
+ * its one mesh after the source file, so the caller passes a copy named after
+ * the job (giving SKM_<name>); with pieces the prefix carries the job name.
+ */
+export function fitParamsFor(
+  fit: FitTo,
+  sourceFile: string,
+  name: string,
+  importParams: Record<string, unknown>,
+): Record<string, unknown> {
+  const params: Record<string, unknown> = {
+    sourceFile,
+    referenceMesh: fit.referenceMesh,
+    targetSkeleton: fit.targetSkeleton,
+    destination: fit.destination ?? importParams.destination ?? "/Game/Tripo",
+    targetHeight: fit.targetHeight ?? "match",
+  };
+  if (fit.pieceNodes) params.pieceNodes = fit.pieceNodes;
+  params.namePrefix = fit.namePrefix ?? (fit.pieceNodes ? `SKM_${name}_` : "SKM_");
+  if (fit.replaceExisting !== undefined) params.replaceExisting = fit.replaceExisting;
+  if (importParams.save !== undefined) params.save = importParams.save;
+  return params;
 }
 
 function waitForExit(child: ChildProcess | undefined, pid: number | undefined, ms: number): Promise<boolean> {
@@ -456,6 +588,7 @@ export default class Generate extends UeMcpTask<Options> {
     if (o.task && !chainFor(o)) {
       throw new Error("A task ref needs at least one step: keep rig=true, set format=fbx, retexture=true, or pass then.");
     }
+    const fitCheck = o.fitTo !== undefined ? checkFitTo(o.fitTo, o) : undefined;
 
     const base = workDir(this.ctx?.project?.projectDir);
     const firstImage = images[0] ?? (viewsGiven ? Object.values(o.views!)[0] : undefined);
@@ -499,7 +632,7 @@ export default class Generate extends UeMcpTask<Options> {
     const rawPlan = planRun.json as Record<string, unknown> | undefined;
     const havePlan = !!rawPlan && rawPlan.dry_run === true;
     const plan = havePlan ? planSummary(rawPlan!) : undefined;
-    warnings.push(...resolved.warnings);
+    warnings.push(...resolved.warnings, ...(fitCheck?.warnings ?? []));
     const settings = settingsOf(o, args, plan, { loadout: resolved.loadout, sources: resolved.sources });
     if (resolved.guidance) settings.loadoutGuidance = resolved.guidance;
     const estimate = plan ? estimateFor(o, plan) : undefined;
@@ -515,8 +648,12 @@ export default class Generate extends UeMcpTask<Options> {
         preparedImages: prepared,
         warnings,
         import: importOptions(o, name),
+        fit: fitCheck ? this.fitPlan(fitCheck.fit, jobDir, name, importOptions(o, name)) : undefined,
         message:
           `Nothing was spent. The whole job is estimated at ${describeEstimate(estimate!)}, at Tripo's list prices. ` +
+          (fitCheck
+            ? `After rigging, asset(fit_rigged_mesh_to_skeleton) fits the model onto ${fitCheck.fit.targetSkeleton} in the editor, for 0 credits (it needs ue-mcp ${FIT_MIN_SERVER} or later). `
+            : "") +
           `Run the same call without dryRun to generate.`,
       };
       if (rawPlan!.valid === false) {
@@ -535,6 +672,7 @@ export default class Generate extends UeMcpTask<Options> {
       name, args, cwd: base, pid: child.pid, startedAt: new Date().toISOString(), import: importOptions(o, name),
       plan, estimate, settings, prepared, warnings,
       segment: o.segmentHint ? { hint: o.segmentHint, chain: afterSegmentChain(o), rig: o.rig !== false } : undefined,
+      fit: fitCheck?.fit,
     };
     writeFileSync(join(jobDir, "job.json"), JSON.stringify(job, null, 2));
     this.logger?.info?.(`tripo make started (pid ${child.pid}) into ${jobDir}`);
@@ -614,10 +752,14 @@ export default class Generate extends UeMcpTask<Options> {
     if (o.destination) params.destination = o.destination;
     if (o.kind) params.kind = o.kind;
 
+    // Whether the file imported last carries the rig, which a fit needs.
+    // With segmentHint the first make does not rig; the segment stage says whether its make did.
+    let rigged = !job.segment && job.settings?.rig !== false;
     if (!modelFile && result.source_model_file) {
       modelFile = result.source_model_file as string;
       warnings.push("The chain stopped early (the model may not be riggable), so the unrigged source model is imported as a static mesh.");
       params.kind = "static";
+      rigged = false;
     }
     if (!modelFile) throw new Error(`tripo make succeeded but reported no model_file: ${JSON.stringify(result)}`);
     modelFile = resolve(job.cwd, modelFile);
@@ -646,6 +788,7 @@ export default class Generate extends UeMcpTask<Options> {
         modelFile = seg.modelFile;
         params.filePath = modelFile;
         if (!seg.rigged && job.segment.rig) params.kind = "static";
+        rigged = seg.rigged;
       }
       if (seg.credits) {
         credits = (credits ?? 0) + seg.credits;
@@ -654,7 +797,12 @@ export default class Generate extends UeMcpTask<Options> {
     }
     const estimate = job.estimate;
     const files = { glb: raw.glb, preview: previewFile, modelFile, jobDir };
-    const parts = segmentation?.file ? partsOf(modelFile, String(segmentation.file), warnings) : undefined;
+    // fitTo's pieceNodes name parts by node, so a fit job lists them even unsegmented.
+    const parts = segmentation?.file
+      ? partsOf(modelFile, String(segmentation.file), warnings)
+      : job.fit && extname(modelFile).toLowerCase() === ".glb"
+        ? partsOf(modelFile, modelFile, warnings)
+        : undefined;
 
     const summary = {
       name: job.name,
@@ -682,6 +830,27 @@ export default class Generate extends UeMcpTask<Options> {
       preparedImages: job.prepared,
     };
 
+    // fitTo: the fit action imports the rigged model onto the project skeleton
+    // in place of import_model. When it cannot run, the model is imported as it
+    // is below, and the result carries the fit call to make next.
+    let fit: Record<string, unknown> | undefined;
+    if (job.fit) {
+      fit = await this.fitStage(job.fit, job.name, modelFile, jobDir, params, rigged, parts, warnings);
+      if (fit.status === "fitted") {
+        const assets = (fit.assets as Array<{ assetPath?: string }> | undefined) ?? [];
+        return {
+          success: true,
+          data: {
+            status: "imported",
+            ...summary,
+            import: { kind: "skeletal", via: "asset(fit_rigged_mesh_to_skeleton)", skeleton: job.fit.targetSkeleton, assets: assets.map((a) => a.assetPath) },
+            fit,
+            warnings,
+          },
+        };
+      }
+    }
+
     // Credits are spent by now, so an import problem never throws: the files
     // and the exact call that imports them go back to the agent instead.
     let imported: Record<string, unknown> | undefined;
@@ -704,15 +873,101 @@ export default class Generate extends UeMcpTask<Options> {
           importCall,
           importParams: params,
           importError,
+          fit,
+          fitCall: fit?.call,
           warnings,
           message:
             `Generated and saved to ${jobDir}; ${summary.credits ?? "?"} credits were spent. The automatic import did not run (${importError}). ` +
-            `Import it next with ${importCall}. asset(import_model) needs ue-mcp 1.4.16-beta.10 or later.`,
+            (fit?.call
+              ? `Fit it onto the project skeleton next with ${fit.call}, which imports it; or import it as it is with ${importCall}.`
+              : `Import it next with ${importCall}.`) +
+            ` asset(import_model) needs ue-mcp 1.4.16-beta.10 or later.`,
         },
       };
     }
     if (Array.isArray(imported.warnings)) warnings.push(...imported.warnings.map(String));
-    return { success: true, data: { status: "imported", ...summary, import: imported, warnings } };
+    return { success: true, data: { status: "imported", ...summary, import: imported, fit, fitCall: fit?.call, warnings } };
+  }
+
+  /** What the dry run says the fit will do: the call it makes once the rigged model exists. */
+  private fitPlan(fit: FitTo, jobDir: string, name: string, importParams: Record<string, unknown>): Record<string, unknown> {
+    const params = fitParamsFor(fit, join(jobDir, "fit", `${name}.glb`), name, importParams);
+    return {
+      action: "asset(fit_rigged_mesh_to_skeleton)",
+      credits: 0,
+      minServerVersion: FIT_MIN_SERVER,
+      params,
+      note:
+        "Runs after rigging, on a copy of the rigged model named after the job, in place of asset(import_model). " +
+        "If the action is missing or fails, the rigged model is imported as it is and the result carries this call to make next.",
+    };
+  }
+
+  /**
+   * Runs the fit on the rigged model. Never throws: credits are spent by now,
+   * so a fit that cannot run comes back as status not_fitted (or skipped) with
+   * the reason and the ready call, and the caller imports the model as it is.
+   */
+  private async fitStage(
+    fit: FitTo,
+    name: string,
+    modelFile: string,
+    jobDir: string,
+    importParams: Record<string, unknown>,
+    rigged: boolean,
+    parts: Record<string, unknown>[] | undefined,
+    warnings: string[],
+  ): Promise<Record<string, unknown>> {
+    if (!rigged) {
+      const reason = "the model that came back is not rigged, and the fit needs a rigged model";
+      warnings.push(`fitTo did not run: ${reason}. It is imported as it is.`);
+      return { status: "skipped", reason };
+    }
+    // Without pieceNodes the fit names its one mesh after the file, so it gets
+    // a copy named after the job rather than Tripo's model.glb.
+    let sourceFile = modelFile;
+    if (!fit.pieceNodes) {
+      try {
+        const dir = join(jobDir, "fit");
+        mkdirSync(dir, { recursive: true });
+        sourceFile = join(dir, `${name}${extname(modelFile)}`);
+        copyFileSync(modelFile, sourceFile);
+      } catch (e) {
+        sourceFile = modelFile;
+        warnings.push(`Could not copy the rigged model for the fit (${e instanceof Error ? e.message : String(e)}), so its mesh is named after ${basename(modelFile)}.`);
+      }
+    }
+    const params = fitParamsFor(fit, sourceFile, name, importParams);
+    const call = fitCallFor(params);
+
+    // A piece name the model does not have makes the fit refuse; say which
+    // names it has, from the parts list, before the call is made.
+    if (fit.pieceNodes && parts) {
+      const known = new Set(parts.flatMap((p) => [p.node, p.material].filter((v): v is string => typeof v === "string")));
+      const missing = Object.values(fit.pieceNodes).flat().filter((n) => !known.has(n));
+      if (missing.length) {
+        warnings.push(`fitTo.pieceNodes names ${missing.join(", ")}, which the model's parts do not have. Its parts are ${[...known].join(", ")}.`);
+      }
+    }
+
+    let error: string;
+    try {
+      const res = await this.call(FIT_ACTION, params);
+      if (res.success) {
+        const data = { ...((res.data ?? {}) as Record<string, unknown>) };
+        if (Array.isArray(data.warnings)) warnings.push(...data.warnings.map(String));
+        const { assets, finalHeightCm, warnings: _w, ...report } = data;
+        return { status: "fitted", assets, finalHeightCm, report, params, call };
+      }
+      error = res.error?.message ?? JSON.stringify(res.data ?? {});
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+    warnings.push(
+      `fitTo did not run (${error}). The rigged model is imported as it is, on its own skeleton. ` +
+        `Fit it onto ${fit.targetSkeleton} next with ${call}. asset(fit_rigged_mesh_to_skeleton) needs ue-mcp ${FIT_MIN_SERVER} or later.`,
+    );
+    return { status: "not_fitted", error, params, call };
   }
 
   /**

@@ -25,6 +25,19 @@ describe("the cli skill", () => {
     expect(afterImport).toContain("IK Retargeter");
   });
 
+  it("points at generate's fitTo and the fit action for joining the project skeleton", () => {
+    expect(afterImport).toContain("`fitTo`");
+    expect(afterImport).toContain('asset(action="fit_rigged_mesh_to_skeleton")');
+  });
+
+  it("documents fitTo's fields, that pieceNodes takes node names and not labels, and the fallback", () => {
+    const intro = skill.slice(0, skill.indexOf("## Making turnaround images"));
+    for (const field of ["referenceMesh", "targetSkeleton", "targetHeight", "pieceNodes"]) expect(intro).toContain(field);
+    expect(intro).toContain("never by smartsegment label");
+    expect(intro).toContain("1.4.16-beta.16");
+    expect(intro).toContain("`fitCall`");
+  });
+
   it("gives the cost of a rigged, segmented character", () => {
     expect(afterImport).toContain("120 credits");
     expect(afterImport).toMatch(/40 for generation.*55 for smartsegment.*25 for the rig/);

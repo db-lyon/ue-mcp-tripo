@@ -721,6 +721,225 @@ describe("garment separation (segmentHint)", () => {
   });
 });
 
+describe("fitTo", () => {
+  const FIT = { referenceMesh: "/Game/Characters/SKM_Manny", targetSkeleton: "/Game/Characters/SK_Mannequin" };
+
+  /** What asset(fit_rigged_mesh_to_skeleton) returns, in the shape core ships. */
+  function fitResult(params: Record<string, unknown>) {
+    const pieces = (params.pieceNodes as Record<string, string[]> | undefined) ?? { [String(params.sourceFile).replace(/^.*[\\/]|\.[^.]+$/g, "")]: ["tripo_part_0"] };
+    return {
+      success: true,
+      data: {
+        assets: Object.entries(pieces).map(([piece, nodes]) => ({
+          piece, assetPath: `${params.destination}/${params.namePrefix}${piece}`, nodes, vertexCount: 300, heightCm: 180, skeleton: params.targetSkeleton,
+        })),
+        finalHeightCm: 180.4,
+        targetHeightCm: 180.4,
+        heightMode: "match",
+        jointErrorSummary: { maxErrorCm: 0.3, meanErrorCm: 0.1, maxErrorBone: "hand_l" },
+        unmatchedWeightGroups: [],
+        placedBones: [{ bone: "ik_foot_root", rule: "ik" }],
+        keptBones: ["root", "pelvis"],
+        warnings: ["2 bones were placed"],
+      },
+    };
+  }
+
+  /** A call mock that answers the fit with `fit` and the import as core does. */
+  function withCalls(
+    call: ReturnType<typeof vi.fn>,
+    fit: (params: Record<string, unknown>) => unknown = fitResult,
+    imp?: () => unknown,
+  ) {
+    call.mockImplementation(async (name: string, params: Record<string, unknown>) => {
+      if (name === "asset.fit_rigged_mesh_to_skeleton") return fit(params);
+      if (imp) return imp();
+      return { success: true, data: { kind: params.kind, mesh: `/Game/Tripo/${params.name}` } };
+    });
+  }
+
+  it("fits the rigged model onto the project skeleton in place of the plain import", async () => {
+    const { task, call } = make(Generate, { prompt: "a knight", fitTo: FIT });
+    withCalls(call);
+    const res = await task.run();
+    expect(res.error?.message).toBeUndefined();
+    const jobDir = join(saved, "AKnight");
+
+    expect(call).toHaveBeenCalledTimes(1);
+    const [name, params] = call.mock.calls[0];
+    expect(name).toBe("asset.fit_rigged_mesh_to_skeleton");
+    // A copy of the rigged GLB named after the job, so the one mesh is SKM_AKnight, not SKM_model.
+    expect(params).toEqual({
+      sourceFile: join(jobDir, "fit", "AKnight.glb"),
+      referenceMesh: FIT.referenceMesh,
+      targetSkeleton: FIT.targetSkeleton,
+      destination: "/Game/Tripo",
+      targetHeight: "match",
+      namePrefix: "SKM_",
+    });
+    expect(readFileSync(join(jobDir, "fit", "AKnight.glb"), "utf8")).toBe(readFileSync(join(jobDir, "model.glb"), "utf8"));
+
+    expect(res.data).toMatchObject({
+      status: "imported",
+      import: { kind: "skeletal", via: "asset(fit_rigged_mesh_to_skeleton)", skeleton: FIT.targetSkeleton, assets: ["/Game/Tripo/SKM_AKnight"] },
+      fit: {
+        status: "fitted",
+        assets: [{ piece: "AKnight", assetPath: "/Game/Tripo/SKM_AKnight", skeleton: FIT.targetSkeleton }],
+        finalHeightCm: 180.4,
+        report: {
+          jointErrorSummary: { maxErrorCm: 0.3 },
+          unmatchedWeightGroups: [],
+          placedBones: [{ bone: "ik_foot_root", rule: "ik" }],
+          heightMode: "match",
+        },
+        call: expect.stringContaining('asset(action="fit_rigged_mesh_to_skeleton", sourceFile='),
+      },
+    });
+    expect(res.data!.warnings).toContain("2 bones were placed");
+    // Resume reads the fit from the job folder, so a pending job still fits.
+    expect(JSON.parse(readFileSync(join(jobDir, "job.json"), "utf8")).fit).toEqual(FIT);
+  });
+
+  it("fits a segmented model's parts as pieces named by node, with the job name in the prefix", async () => {
+    const fitTo = { ...FIT, targetHeight: 175, pieceNodes: { Body: ["tripo_part_0"], Poncho: ["Material_tripo_part_1"] }, destination: "/Game/Player", replaceExisting: true };
+    const { task, call } = make(Generate, { prompt: "an elf", segmentHint: "poncho, body", fitTo, save: false });
+    withCalls(call);
+    const res = await task.run();
+    expect(res.error?.message).toBeUndefined();
+    const jobDir = join(saved, "AnElf");
+    expect(call.mock.calls[0][1]).toEqual({
+      sourceFile: join(jobDir, "rigged", "model.glb"),
+      referenceMesh: FIT.referenceMesh,
+      targetSkeleton: FIT.targetSkeleton,
+      destination: "/Game/Player",
+      targetHeight: 175,
+      pieceNodes: fitTo.pieceNodes,
+      namePrefix: "SKM_AnElf_",
+      replaceExisting: true,
+      save: false,
+    });
+    expect((res.data!.fit as { assets: Array<{ assetPath: string }> }).assets.map((a) => a.assetPath)).toEqual([
+      "/Game/Player/SKM_AnElf_Body", "/Game/Player/SKM_AnElf_Poncho",
+    ]);
+    expect(res.data!.parts).toHaveLength(2);
+    expect((res.data!.warnings as string[]).join(" ")).not.toContain("do not have");
+  });
+
+  it("says which part names the model has when pieceNodes names one it lacks", async () => {
+    const fitTo = { ...FIT, pieceNodes: { Hair: ["tripo_part_7"] } };
+    const { task, call } = make(Generate, { prompt: "an elf", segmentHint: "poncho, body", fitTo });
+    withCalls(call, () => ({ success: false, error: new Error("pieceNodes.Hair names 'tripo_part_7', which is neither a mesh node nor a material slot of the file") }));
+    const res = await task.run();
+    const warnings = (res.data!.warnings as string[]).join("\n");
+    expect(warnings).toContain("tripo_part_7, which the model's parts do not have. Its parts are tripo_part_0, Material_tripo_part_0, tripo_part_1, Material_tripo_part_1");
+    expect(res.data!.fit).toMatchObject({ status: "not_fitted", error: expect.stringContaining("neither a mesh node") });
+  });
+
+  it("imports the rigged model as it is, with a warning and the ready fit call, when ue-mcp lacks the action", async () => {
+    const { task, call } = make(Generate, { prompt: "a knight", fitTo: FIT });
+    withCalls(call, () => {
+      throw new Error('Cannot resolve task "asset.fit_rigged_mesh_to_skeleton"');
+    });
+    const res = await task.run();
+    expect(res.success).toBe(true);
+    const jobDir = join(saved, "AKnight");
+    expect(call.mock.calls.map((c) => c[0])).toEqual(["asset.fit_rigged_mesh_to_skeleton", "asset.import_model"]);
+    expect(call.mock.calls[1][1]).toMatchObject({ filePath: join(jobDir, "model.glb"), kind: "skeletal", name: "AKnight" });
+    const fitCall =
+      `asset(action="fit_rigged_mesh_to_skeleton", sourceFile=${JSON.stringify(join(jobDir, "fit", "AKnight.glb"))}, ` +
+      `referenceMesh="/Game/Characters/SKM_Manny", targetSkeleton="/Game/Characters/SK_Mannequin", destination="/Game/Tripo", targetHeight="match", namePrefix="SKM_")`;
+    expect(res.data).toMatchObject({
+      status: "imported",
+      import: { kind: "skeletal", mesh: "/Game/Tripo/AKnight" },
+      fit: { status: "not_fitted", error: expect.stringContaining("Cannot resolve task"), call: fitCall },
+      fitCall,
+    });
+    const warning = (res.data!.warnings as string[]).find((w) => w.startsWith("fitTo did not run"))!;
+    expect(warning).toContain(fitCall);
+    expect(warning).toContain("ue-mcp 1.4.16-beta.16 or later");
+  });
+
+  it("returns both ready calls when neither the fit nor the import can run", async () => {
+    const { task, call } = make(Generate, { prompt: "a knight", fitTo: FIT });
+    withCalls(call, () => ({ success: false, error: new Error("Unknown action") }), () => ({ success: false, error: new Error("Unknown action") }));
+    const res = await task.run();
+    expect(res.success).toBe(true);
+    expect(res.data).toMatchObject({ status: "generated", importError: "Unknown action", fitCall: expect.stringContaining("fit_rigged_mesh_to_skeleton") });
+    expect(res.data!.message).toContain("Fit it onto the project skeleton next with asset(action=\"fit_rigged_mesh_to_skeleton\"");
+    expect(res.data!.message).toContain('asset(action="import_model"');
+  });
+
+  it("skips the fit and imports as today when the chain stopped before the rig", async () => {
+    process.env.FAKE_TRIPO_MODE = "stopped-early";
+    const { task, call } = make(Generate, { prompt: "a blob", fitTo: FIT });
+    withCalls(call);
+    const res = await task.run();
+    expect(call.mock.calls.map((c) => c[0])).toEqual(["asset.import_model"]);
+    expect(call.mock.calls[0][1]).toMatchObject({ kind: "static" });
+    expect(res.data!.fit).toMatchObject({ status: "skipped" });
+  });
+
+  it("lists the fit step at 0 credits in the dry run, with the call it will make", async () => {
+    const { task, call } = make(Generate, { prompt: "a knight", fitTo: FIT, dryRun: true });
+    const res = await task.run();
+    expect(res.success).toBe(true);
+    expect(call).not.toHaveBeenCalled();
+    const est = res.data!.creditEstimate as { credits: number; steps: Array<Record<string, unknown>> };
+    expect(est.steps[est.steps.length - 1]).toMatchObject({ step: "fit", type: "fit_rigged_mesh_to_skeleton", credits: 0, basis: "editor" });
+    expect(est.credits).toBe(135);
+    expect(res.data!.fit).toMatchObject({
+      action: "asset(fit_rigged_mesh_to_skeleton)",
+      credits: 0,
+      minServerVersion: "1.4.16-beta.16",
+      params: { referenceMesh: FIT.referenceMesh, targetSkeleton: FIT.targetSkeleton, targetHeight: "match", namePrefix: "SKM_" },
+    });
+    expect(res.data!.message).toContain(`fits the model onto ${FIT.targetSkeleton} in the editor, for 0 credits`);
+    expect(res.data!.settings).toMatchObject({ fitTo: FIT });
+  });
+
+  it("warns in the dry run when pieceNodes uses smartsegment labels instead of part names", async () => {
+    const res = await make(Generate, { prompt: "an elf", segmentHint: "hair, body", fitTo: { ...FIT, pieceNodes: { Hair: ["hair"] } }, dryRun: true }).task.run();
+    expect(res.success).toBe(true);
+    expect((res.data!.warnings as string[]).join(" ")).toContain('fitTo.pieceNodes.Hair names "hair", which is not a Tripo part name');
+  });
+
+  it("refuses a fitTo it cannot run before anything is spent", async () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ fitTo: FIT, rig: false }, "cannot be combined with rig=false"],
+      [{ fitTo: { targetSkeleton: FIT.targetSkeleton } }, "fitTo.referenceMesh is required"],
+      [{ fitTo: { ...FIT, height: "match" } }, "takes targetHeight"],
+      [{ fitTo: { ...FIT, pieces: { Hair: ["hair"] } } }, "takes pieceNodes"],
+      [{ fitTo: { ...FIT, targetHeight: -4 } }, "fitTo.targetHeight"],
+      [{ fitTo: { ...FIT, pieceNodes: { Hair: [] } } }, "fitTo.pieceNodes.Hair must be a non-empty list"],
+      [{ fitTo: { ...FIT, skeleton: "x" } }, 'fitTo has no field "skeleton"'],
+    ];
+    for (const [opts, msg] of cases) {
+      const res = await make(Generate, { prompt: "a knight", ...opts }).task.run();
+      expect(res.success, msg).toBe(false);
+      expect(res.error!.message).toContain(msg);
+    }
+    expect(recorded()).toHaveLength(0);
+  });
+
+  it("takes fitTo from a loadout, so a project can name its skeleton once", async () => {
+    const { task, call } = make(Generate, { prompt: "a knight", loadout: "player" });
+    Object.defineProperty(task, "config", { value: { loadouts: { player: { rig: true, fitTo: FIT } } } });
+    withCalls(call);
+    const res = await task.run();
+    expect(call.mock.calls[0][0]).toBe("asset.fit_rigged_mesh_to_skeleton");
+    expect(res.data!.settings).toMatchObject({ sources: { fitTo: "loadout:player" } });
+  });
+
+  it("leaves a call without fitTo unchanged: one plain import and no fit block", async () => {
+    const { task, call } = make(Generate, { prompt: "a knight" });
+    const res = await task.run();
+    expect(call.mock.calls.map((c) => c[0])).toEqual(["asset.import_model"]);
+    expect(res.data!.fit).toBeUndefined();
+    expect(res.data!.fitCall).toBeUndefined();
+    expect(res.data!.parts).toBeUndefined();
+  });
+});
+
 describe("login", () => {
   beforeEach(() => {
     process.env.FAKE_TRIPO_LOGIN_STATE = join(projectDir, "parked-grant.json");
