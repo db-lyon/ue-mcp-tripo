@@ -23,6 +23,7 @@ import {
 } from "../shared/cli.js";
 import { configOf, loadoutsFrom, resolveOptions, type Sources } from "../shared/loadouts.js";
 import { prepareViews, resolveViews, VIEW_KEYS, type PrepareResult } from "../shared/images.js";
+import { readGlbParts } from "../shared/glb.js";
 import {
   annotateBreakdown,
   describeEstimate,
@@ -339,6 +340,38 @@ const RIG_TIMEOUT_MS = 20 * 60_000;
 const SEGMENT_COST_NOTE =
   "segmentHint adds a mesh smartsegment task on the generated GLB (55 credits at list price), then rigs the segmented file; both are in the estimate.";
 
+/** smartsegment's comma-separated labels as a list, or undefined when it returned none. */
+export function labelsOf(prompt: unknown): string[] | undefined {
+  if (typeof prompt !== "string") return undefined;
+  const labels = prompt.split(",").map((s) => s.trim()).filter(Boolean);
+  return labels.length ? labels : undefined;
+}
+
+/**
+ * smartsegment returns its labels in one list and the parts as GLB nodes
+ * named tripo_part_N, with nothing that ties one to the other. In real jobs
+ * the node order differed from the label order (for "hair, head, shirt, arms,
+ * hands, leggings, feet", tripo_part_2 was the feet and tripo_part_4 the
+ * shirt), so the plugin does not rename nodes or guess a label per part.
+ */
+export const LABEL_ORDER_NOTE =
+  "smartsegment's labels are not in node order, so each part's label is null. Match a label to a part by its bounds " +
+  "(meters, glTF axes: Y up, the model faces +X) or by looking at it; the material names the Unreal section.";
+
+/**
+ * The parts of the imported model: its GLB when the model is one (the rig
+ * keeps tripo_part_N and the part order), else the segmented GLB.
+ */
+function partsOf(modelFile: string, segmentedGlb: string, warnings: string[]): Record<string, unknown>[] | undefined {
+  const file = extname(modelFile).toLowerCase() === ".glb" ? modelFile : segmentedGlb;
+  try {
+    return readGlbParts(file).map((p) => ({ node: p.node, label: null, material: p.material, bounds: p.bounds, verts: p.verts, tris: p.tris }));
+  } catch (e) {
+    warnings.push(`Could not read the parts of ${file}: ${e instanceof Error ? e.message : String(e)}`);
+    return undefined;
+  }
+}
+
 /** The estimate a job recorded, or for a job.json written before every step was priced, its generation estimate. */
 function estimateOf(job: Job): Record<string, unknown> | undefined {
   if (job.estimate) return { ...job.estimate };
@@ -621,6 +654,7 @@ export default class Generate extends UeMcpTask<Options> {
     }
     const estimate = job.estimate;
     const files = { glb: raw.glb, preview: previewFile, modelFile, jobDir };
+    const parts = segmentation?.file ? partsOf(modelFile, String(segmentation.file), warnings) : undefined;
 
     const summary = {
       name: job.name,
@@ -642,6 +676,7 @@ export default class Generate extends UeMcpTask<Options> {
       credits,
       creditsBreakdown: annotateBreakdown(creditsBreakdown, estimate),
       segmentation,
+      parts,
       settings: job.settings,
       creditEstimate: estimateOf(job),
       preparedImages: job.prepared,
@@ -716,8 +751,13 @@ export default class Generate extends UeMcpTask<Options> {
       (sj.model_file ? resolve(cwd, String(sj.model_file)) : undefined);
     const segCredits = Number(sj.credits_consumed ?? 0);
     const breakdown: unknown[] = [{ task_id: sj.task_id, type: sj.type ?? "smartsegment_model", credits_consumed: segCredits }];
+    // The labels are the task's output.prompt, which the smartsegment command's
+    // own result leaves out; task get returns it, free.
+    const prompt = typeof sj.prompt === "string" ? sj.prompt : await this.segmentLabels(String(sj.task_id), cwd);
     const segmentation: Record<string, unknown> = {
-      status: "segmented", hint: seg.hint, taskId: sj.task_id, credits: segCredits, file: segGlb, prompt: sj.prompt,
+      status: "segmented", hint: seg.hint, taskId: sj.task_id, credits: segCredits, file: segGlb, prompt,
+      labels: labelsOf(prompt),
+      labelOrder: LABEL_ORDER_NOTE,
     };
     if (!segGlb) {
       warnings.push("mesh smartsegment succeeded but returned no GLB, so the unsegmented model is imported and the rig steps did not run.");
@@ -751,6 +791,17 @@ export default class Generate extends UeMcpTask<Options> {
       segmentation: { ...segmentation, rigCredits },
       modelFile: resolve(cwd, String(mj.model_file)),
     };
+  }
+
+  /** smartsegment's part labels (its output.prompt), or undefined when task get cannot say. */
+  private async segmentLabels(taskId: string, cwd: string): Promise<string | undefined> {
+    try {
+      const r = await runCli(withAddedFlags(["task", "get", taskId]), { cwd, timeoutMs: 60_000 });
+      const out = (r.json as { output?: { prompt?: unknown } } | undefined)?.output;
+      return typeof out?.prompt === "string" ? out.prompt : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /** `tripo task get <id> --download` into dir. Never throws: the run already succeeded. */

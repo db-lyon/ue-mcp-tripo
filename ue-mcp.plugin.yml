@@ -161,7 +161,7 @@ provides:
           animation:          { type: string, description: "One preset animation, e.g. walk or preset:quadruped:walk" }
           retexture:          { type: boolean, description: "Add a texture step first (for an untextured task ref)" }
           pbr:                { type: boolean, description: "PBR textures (default false, as in Tripo's guidance)" }
-          segmentHint:        { type: string, description: "Separate garments or parts: after generating, runs mesh smartsegment on the GLB with this hint (e.g. \"poncho, body\"), then rigs the segmented model. Adds 55 credits at list price; off by default. Not with task or then" }
+          segmentHint:        { type: string, description: "Separate garments or parts: after generating, runs mesh smartsegment on the GLB with this hint (e.g. \"poncho, body\"), then rigs the segmented model. Adds 55 credits at list price; off by default. Not with task or then. The result lists smartsegment's labels and each part's node, material, bounds and counts; the labels are not in part order" }
           format:             { type: string, description: "glb (default) | fbx (adds convert:fbx as the last step)" }
           model:              { type: string, description: "Generation model, passed as --model. Default H3.1, the cheapest the CLI can price; P2 and P1 only when asked" }
           params:             { type: array, description: "Extra make -p key=value pairs, e.g. [\"face_limit=20000\"]. Premium options such as texture_quality=detailed go here, only when asked" }

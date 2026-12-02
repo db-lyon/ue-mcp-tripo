@@ -4,7 +4,7 @@
  * mimics the real CLI's output contract as documented by `tripo docs`.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,7 +14,8 @@ import LoginPoll from "../src/tasks/LoginPoll.js";
 import AuthStatus from "../src/tasks/AuthStatus.js";
 import SetKey from "../src/tasks/SetKey.js";
 import ClearKey from "../src/tasks/ClearKey.js";
-import Generate, { afterSegmentChain, chainFor, linkExpiry, makeArgs } from "../src/tasks/Generate.js";
+import Generate, { afterSegmentChain, chainFor, labelsOf, linkExpiry, makeArgs } from "../src/tasks/Generate.js";
+import { readGlbParts } from "../src/shared/glb.js";
 import PrepareImages from "../src/tasks/PrepareImages.js";
 import { drawFigure } from "./helpers/figures.js";
 
@@ -606,6 +607,35 @@ describe("garment separation (segmentHint)", () => {
     expect(res.data!.creditsBreakdown).toEqual(expect.arrayContaining([expect.objectContaining({ type: "smartsegment_model", credits_consumed: 55 })]));
   });
 
+  it("returns smartsegment's labels and the imported model's parts, without claiming which label is which part", async () => {
+    const res = await make(Generate, { prompt: "an elf in a poncho", segmentHint: "poncho, body" }).task.run();
+    // The labels come from task get, since the smartsegment command's result has none.
+    expect(runs().some((a) => a[0] === "task" && a[1] === "get" && a[2] === "seg-9" && !a.includes("--download"))).toBe(true);
+    expect(res.data!.segmentation).toMatchObject({
+      prompt: "body, poncho",
+      labels: ["body", "poncho"],
+      labelOrder: expect.stringContaining("not in node order"),
+    });
+    // Read from the rigged GLB: skinned parts keep their model-space bounds.
+    expect(res.data!.parts).toEqual([
+      { node: "tripo_part_0", label: null, material: "Material_tripo_part_0", bounds: { min: [-0.1, -0.5, -0.2], max: [0.1, 0.5, 0.2] }, verts: 300, tris: 300 },
+      { node: "tripo_part_1", label: null, material: "Material_tripo_part_1", bounds: { min: [-0.15, -0.2, -0.3], max: [0.15, 0.2, 0.3] }, verts: 120, tris: 120 },
+    ]);
+  });
+
+  it("reads the parts from the segmented GLB, node translations applied, when there is no rig", async () => {
+    const res = await make(Generate, { prompt: "a cape", rig: false, segmentHint: "cape" }).task.run();
+    expect((res.data!.parts as Array<{ node: string; bounds: unknown }>).map((p) => [p.node, p.bounds])).toEqual([
+      ["tripo_part_0", { min: [-0.1, 0, -0.2], max: [0.1, 1, 0.2] }],
+      ["tripo_part_1", { min: [-0.15, 0.4, -0.3], max: [0.15, 0.8, 0.3] }],
+    ]);
+  });
+
+  it("has no parts when nothing was segmented", async () => {
+    const res = await make(Generate, { prompt: "a knight" }).task.run();
+    expect(res.data!.parts).toBeUndefined();
+  });
+
   it("states the segmentation cost before spending, and is off unless asked for", async () => {
     const dry = await make(Generate, { prompt: "an elf", segmentHint: "poncho", dryRun: true }).task.run();
     expect(dry.data!.creditEstimate.notes.join(" ")).toContain("55 credits");
@@ -630,6 +660,32 @@ describe("garment separation (segmentHint)", () => {
     const steps = (res.data!.creditsBreakdown as Array<{ step: string; estimated?: number | null }>).map((b) => [b.step, b.estimated]);
     // The fake's makes each report generation and rig; the estimate has one generation, so the second has none to compare.
     expect(steps).toEqual([["text_to_model", 110], ["rig", 25], ["smartsegment", 55], ["text_to_model", null], ["rig", null]]);
+  });
+
+  it("splits smartsegment's prompt into labels", () => {
+    expect(labelsOf("hair, head, shirt, arms, hands, leggings, feet")).toEqual(["hair", "head", "shirt", "arms", "hands", "leggings", "feet"]);
+    expect(labelsOf(" , ")).toBeUndefined();
+    expect(labelsOf(undefined)).toBeUndefined();
+  });
+
+  it("applies rotation and scale from the node hierarchy to unskinned parts", () => {
+    const file = join(projectDir, "rot.glb");
+    const json = Buffer.from(JSON.stringify({
+      scenes: [{ nodes: [1] }],
+      nodes: [
+        { name: "p", mesh: 0 },
+        // 90 degrees about X, then 2x: +Y becomes +Z.
+        { name: "root", children: [0], rotation: [Math.SQRT1_2, 0, 0, Math.SQRT1_2], scale: [2, 2, 2], translation: [1, 0, 0] },
+      ],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+      accessors: [{ count: 6, min: [0, 0, 0], max: [1, 1, 0] }],
+    }));
+    const pad = Buffer.alloc((4 - (json.length % 4)) % 4, 0x20);
+    const head = Buffer.alloc(20);
+    head.writeUInt32LE(0x46546c67, 0); head.writeUInt32LE(2, 4); head.writeUInt32LE(20 + json.length + pad.length, 8);
+    head.writeUInt32LE(json.length + pad.length, 12); head.writeUInt32LE(0x4e4f534a, 16);
+    writeFileSync(file, Buffer.concat([head, json, pad]));
+    expect(readGlbParts(file)).toEqual([{ node: "p", material: undefined, bounds: { min: [1, 0, 0], max: [3, 0, 2] }, verts: 6, tris: 2 }]);
   });
 
   it("converts to FBX last in the second stage only for format=fbx", () => {

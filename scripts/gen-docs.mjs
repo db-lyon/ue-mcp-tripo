@@ -59,6 +59,7 @@ These come from a project's character and cloth work, observed in its editor and
 - Tripo's auto-skin puts garment weight on arm bones (one poncho had 48% on them). Cloth input follows the skinned pose, so a garment that hangs from the shoulders balloons or spikes when the arms move, even with simulation off. Reweight such garments to the clavicles, spine and neck, and check that the share on arm bones is 0, before any clothing data is made.
 - Tripo's auto physics asset had 12 bodies with no clavicle, neck or lower-arm bodies. Its radii looked large for a 100 cm character (unverified: the capsules were not visualized). Look at them before tuning cloth.
 - The Unreal section index is not the Tripo part number. Read the material of each section: one poncho was section 4 and section 3 was the head, and binding to the wrong section is silent.
+- smartsegment's labels (\`segmentation.labels\`) are not in part order: for "hair, head, shirt, arms, hands, leggings, feet", \`tripo_part_2\` was the feet and \`tripo_part_4\` the shirt. The result's \`parts\` gives each part's node, material, bounds (meters, Y up), vertex and triangle counts, with \`label\` null; assign labels from the bounds (hair highest, feet lowest, arms widest) before acting on a part.
 - Garments need to be their own part and their own material section to simulate, so use \`segmentHint\` when generation fuses them. A double-walled garment balloons and clips when simulated as it is; the route below simulates a single-layer sheet in its place.
 
 ## Garments as cloth
