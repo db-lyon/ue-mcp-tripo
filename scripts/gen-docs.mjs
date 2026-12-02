@@ -55,6 +55,9 @@ Marked (Tripo) are Tripo's own guidance; the rest is what the preparation step d
 
 These come from a project's character and cloth work, observed in its editor and files unless marked unverified.
 
+- Tripo models are 1 m tall (100 cm in Unreal) and face +X. Scale and turn them to match the project's characters before comparing them with the mannequin or placing them beside it.
+- A \`spec=unreal\` rig has the mannequin's bone names but not its bone frames. The project's mannequin animations therefore twist on it, and it cannot join the mannequin skeleton as it is. Fit the mesh to the project skeleton, or retarget the animations with an IK Retargeter, before playing them.
+- A rigged, segmented character costs 120 credits: 40 for generation (the \`humanoid\` loadout from a turnaround), 55 for smartsegment and 25 for the rig. The dry run's estimate includes all three.
 - Inspect the raw GLB (scale in cm, part count, cracks, one fused shell or separate parts) before any conversion. Tripo's FBX convert caused tiny scale and cracks that the same task as GLB did not have.
 - Tripo's auto-skin puts garment weight on arm bones (one poncho had 48% on them). Cloth input follows the skinned pose, so a garment that hangs from the shoulders balloons or spikes when the arms move, even with simulation off. Reweight such garments to the clavicles, spine and neck, and check that the share on arm bones is 0, before any clothing data is made.
 - Tripo's auto physics asset had 12 bodies with no clavicle, neck or lower-arm bodies. Its radii looked large for a 100 cm character (unverified: the capsules were not visualized). Look at them before tuning cloth.
