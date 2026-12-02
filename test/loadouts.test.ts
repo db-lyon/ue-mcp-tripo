@@ -183,7 +183,11 @@ describe("the built-in loadouts against the real pinned CLI", () => {
     expect(gen.face_limit).toBe(BUILTIN[name].faceLimit);
     expect(gen).not.toHaveProperty("geometry_quality");
     expect(plan.warnings.filter((w) => /removed|adjusted/.test(w))).toEqual([]);
-    expect(res.data!.creditEstimate.credits).toBeLessThanOrEqual(35);
+    // The generation step stays cheap; the total adds the rig (25) for rigged loadouts.
+    const est = res.data!.creditEstimate as { credits: number; steps: Array<{ basis?: string; credits: number }> };
+    const genCredits = est.steps.find((s) => s.basis === "cli")!.credits;
+    expect(genCredits).toBeLessThanOrEqual(35);
+    expect(est.credits).toBe(genCredits + (BUILTIN[name].rig === true ? 25 : 0));
     expect(gen.pbr).toBe(BUILTIN[name].pbr);
     if (name === "humanoid") {
       // The verified settings reach the request intact; the CLI picks the texture version itself.

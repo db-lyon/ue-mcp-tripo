@@ -160,15 +160,36 @@ if (command === "mesh" && argv[1] === "smartsegment") {
 if (command === "make") {
   if (argv.includes("--dry-run")) {
     const valid = mode !== "invalid-plan";
+    // The chain steps, named and split as the real CLI's parseThenExpression does.
+    const known = ["texture", "convert", "rig-check", "rig", "retarget", "decimate", "segment", "uv"];
+    const chain = [];
+    for (const part of (opt("--then") ?? "").split(",").filter(Boolean)) {
+      const [head, ...rest] = part.split(":");
+      if (!known.includes(head) && part.includes("=") && chain.length) {
+        const [k, v] = part.split("=");
+        chain[chain.length - 1].payload[k] = v;
+        continue;
+      }
+      const payload = {};
+      for (const t of rest.join(":").split(",").filter(Boolean)) {
+        if (t.includes("=")) payload[t.split("=")[0]] = t.split("=")[1];
+        else if (head === "convert") payload.format = t;
+      }
+      chain.push({ name: head, payload });
+    }
+    const unpriced = process.env.FAKE_TRIPO_UNPRICED === "1";
     emit({
       dry_run: true,
       valid,
       input: argv[1],
       model: opt("--model") ?? "P2-20260801",
-      steps: [{ name: "text-to-model", payload: { prompt: argv[1], pbr: true, model: opt("--model") ?? "P2-20260801" } }],
+      steps: [
+        { name: "text-to-model", task_type: "text_to_model", payload: { prompt: argv[1], pbr: true, model: opt("--model") ?? "P2-20260801" } },
+        ...chain,
+      ],
       warnings: [],
       errors: valid ? [] : ["face_limit out of range"],
-      generation_credits_estimate: valid ? 110 : null,
+      generation_credits_estimate: valid && !unpriced ? 110 : null,
       cost_notes: valid ? ["estimated generation cost: 110 credits (official list price; chain steps not estimated)"] : [],
     });
     process.exit(valid ? 0 : 2);
